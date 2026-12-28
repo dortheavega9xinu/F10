@@ -25,11 +25,13 @@ import { CustomSelect, type SelectDotTone } from '../ui/CustomSelect';
 import {
   cancelMetaReelUpload,
   deleteReelPost,
-  fetchReadyMetaAccounts,
   fetchReelPosts,
+  MetaTokenError,
   publishMetaReel,
   recordReelPost,
+  saveSealedToken,
   startMetaReelUpload,
+  updateFbAccountStatus,
   uploadMetaReelBinary,
   type FbAccount,
   type FbPage,
@@ -41,7 +43,10 @@ interface PostSectionProps {
   userId: string;
   accounts: FbAccount[];
   pages: FbPage[];
+  sealedTokens: Map<string, string>;
+  readyTokenHints: Map<string, string>;
   onOpenAccounts: () => void;
+  onReload: (toast?: string) => Promise<void>;
   onNotify: (msg: string) => void;
 }
 
@@ -102,7 +107,10 @@ export function PostSection({
   userId,
   accounts,
   pages,
+  sealedTokens,
+  readyTokenHints,
   onOpenAccounts,
+  onReload,
   onNotify,
 }: PostSectionProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -126,7 +134,6 @@ export function PostSection({
   const [accessToken, setAccessToken] = useState('');
   const [showToken, setShowToken] = useState(false);
   const [overrideToken, setOverrideToken] = useState(false);
-  const [readyTokens, setReadyTokens] = useState<Map<string, string>>(() => new Map());
   const [caption, setCaption] = useState('');
   const [publishMode, setPublishMode] = useState<PublishMode>('DRAFT');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -154,10 +161,16 @@ export function PostSection({
   const selectedAccount = selectedPage
     ? accountById.get(selectedPage.accountId) ?? null
     : null;
-  const cachedTokenHint = selectedAccount?.fbUserId
-    ? readyTokens.get(selectedAccount.fbUserId) ?? null
+  const selectedFbUserId = selectedAccount?.fbUserId;
+  const cachedTokenHint = selectedFbUserId
+    ? readyTokenHints.get(selectedFbUserId) ?? null
     : null;
-  const needsTokenInput = !cachedTokenHint || overrideToken;
+  const hasStoredSealedToken = Boolean(
+    selectedFbUserId && sealedTokens.has(selectedFbUserId)
+  );
+  const displayTokenHint = cachedTokenHint ?? selectedAccount?.tokenHint ?? '••••';
+  const hasUsableToken = Boolean(cachedTokenHint || hasStoredSealedToken);
+  const needsTokenInput = !hasUsableToken || overrideToken;
 
   // Keep selected page synced if pages load or update
   useEffect(() => {
@@ -182,33 +195,14 @@ export function PostSection({
     };
   }, [selectedFile]);
 
-  // Load recent test upload history + which accounts already have active server tokens
-  const refreshReadyTokens = async () => {
-    const list = await fetchReadyMetaAccounts();
-    const map = new Map<string, string>();
-    for (const item of list) {
-      map.set(item.fbUserId, item.tokenHint);
-    }
-    setReadyTokens(map);
-  };
-
+  // Load recent test upload history
   useEffect(() => {
     let active = true;
     const loadInitial = async () => {
       setHistoryLoading(true);
       try {
-        const [rows, readyList] = await Promise.all([
-          fetchReelPosts(userId),
-          fetchReadyMetaAccounts(),
-        ]);
-        if (active) {
-          setHistory(rows);
-          const map = new Map<string, string>();
-          for (const item of readyList) {
-            map.set(item.fbUserId, item.tokenHint);
-          }
-          setReadyTokens(map);
-        }
+        const rows = await fetchReelPosts(userId);
+        if (active) setHistory(rows);
       } catch {
         // Keep history empty if fetch fails; user can still test upload
       } finally {
@@ -275,11 +269,13 @@ export function PostSection({
     }
 
     const parentAccount = accountById.get(targetPage.accountId);
-    const hasCachedToken = Boolean(
-      parentAccount?.fbUserId && readyTokens.has(parentAccount.fbUserId)
+    const parentFbUserId = parentAccount?.fbUserId;
+    const storedSealed = parentFbUserId ? sealedTokens.get(parentFbUserId) : undefined;
+    const hasAccountToken = Boolean(
+      parentFbUserId && (readyTokenHints.has(parentFbUserId) || storedSealed)
     );
     const cleanToken = needsTokenInput ? accessToken.trim() : '';
-    if ((!hasCachedToken || overrideToken) && cleanToken.length < 20) {
+    if ((!hasAccountToken || overrideToken) && cleanToken.length < 20) {
       setFormError('Paste a valid Meta access token with pages_manage_posts permission.');
       return;
     }
@@ -294,21 +290,34 @@ export function PostSection({
     let currentStep: UploadStage = 'starting';
 
     try {
-      // Step 1: Initialize upload session on backend (reuses cached account token if available)
+      // Step 1: Initialize upload session (reuses stored/cached token automatically)
       currentStep = 'starting';
       setStage('starting');
       const startData = await startMetaReelUpload({
         pageId: targetPage.fbPageId,
-        fbUserId: parentAccount?.fbUserId,
+        fbUserId: parentFbUserId,
+        sealedToken: cleanToken ? undefined : storedSealed,
         ...(cleanToken ? { accessToken: cleanToken } : {}),
       });
       activeSessionId = startData.sessionId;
       currentVideoId = startData.videoId;
 
-      if (cleanToken) {
+      // Persist newly supplied valid token (server-sealed ciphertext only)
+      if (cleanToken && startData.sealedToken && parentAccount && parentFbUserId) {
+        await saveSealedToken({
+          userId,
+          accountId: parentAccount.id,
+          fbUserId: parentFbUserId,
+          sealedToken: startData.sealedToken,
+          tokenHint: startData.tokenHint ?? undefined,
+        });
+        await updateFbAccountStatus(userId, parentAccount.id, 'connected');
         setAccessToken('');
         setOverrideToken(false);
-        void refreshReadyTokens();
+        void onReload();
+      } else if (cleanToken) {
+        setAccessToken('');
+        setOverrideToken(false);
       }
 
       // Step 2: Upload video bytes to rupload.facebook.com via backend
@@ -358,6 +367,18 @@ export function PostSection({
     } catch (err) {
       if (activeSessionId) {
         void cancelMetaReelUpload(activeSessionId);
+      }
+      const isTokenIssue = err instanceof MetaTokenError && err.tokenIssue;
+      if (isTokenIssue) {
+        setOverrideToken(true);
+        if (parentAccount) {
+          try {
+            await updateFbAccountStatus(userId, parentAccount.id, 'token_expiring');
+            await onReload();
+          } catch {
+            // Keep real token error visible
+          }
+        }
       }
       const message =
         err instanceof Error ? err.message : 'Reel upload failed. Please try again.';
@@ -517,13 +538,13 @@ export function PostSection({
                 />
               </div>
 
-              {/* Connected Token Status (or one-time paste if server restarted) */}
+              {/* Connected Token Status (hidden input unless missing or Meta reports a token issue) */}
               {!needsTokenInput ? (
                 <div className="rounded-lg border border-[#BBF7D0] bg-[#F0FDF4] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="inline-flex items-center gap-1.5 font-medium text-[#166534]">
                     <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                     <span>
-                      Using connected token ({cachedTokenHint})
+                      Using saved token ({displayTokenHint})
                       {selectedAccount ? ` from ${selectedAccount.name}` : ''}
                     </span>
                   </span>
@@ -533,7 +554,7 @@ export function PostSection({
                     onClick={() => setOverrideToken(true)}
                     className="text-[11px] font-medium text-[#15803D] hover:underline whitespace-nowrap shrink-0"
                   >
-                    Use different token
+                    Update token
                   </button>
                 </div>
               ) : (
@@ -545,7 +566,7 @@ export function PostSection({
                     >
                       Meta Access Token
                     </label>
-                    {cachedTokenHint && (
+                    {hasUsableToken && (
                       <button
                         type="button"
                         onClick={() => {
@@ -554,7 +575,7 @@ export function PostSection({
                         }}
                         className="text-[11px] font-medium text-[#1D4ED8] hover:underline"
                       >
-                        Use saved ({cachedTokenHint})
+                        Use saved ({displayTokenHint})
                       </button>
                     )}
                   </div>
@@ -586,8 +607,7 @@ export function PostSection({
                     </button>
                   </div>
                   <p className="mt-1.5 text-[11px] text-[#64748B]">
-                    Server restarted or session expired — paste once (or click Sync / Check in Accounts).
-                    F10 caches it in server memory for this account so you don&apos;t have to re-enter it.
+                    Enter once to save &amp; sync securely (encrypted on the server). F10 will only ask again if Facebook reports a token issue.
                   </p>
                 </div>
               )}

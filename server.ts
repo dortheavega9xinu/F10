@@ -22,6 +22,66 @@ const MAX_CACHED_ACCOUNTS = 200;
 const MAX_PAGES_TO_FETCH = 200;
 const MAX_INSIGHTS_CONCURRENCY = 20;
 
+// Server-only AES-256-GCM key for sealing Meta tokens stored in Firestore fbTokens.
+// Set TOKEN_ENCRYPTION_KEY in Secrets so sealed tokens persist across server restarts.
+const RAW_TOKEN_ENCRYPTION_KEY = process.env.TOKEN_ENCRYPTION_KEY?.trim() || '';
+const HAS_PERSISTENT_ENCRYPTION_KEY = RAW_TOKEN_ENCRYPTION_KEY.length > 0;
+const TOKEN_SEAL_KEY = HAS_PERSISTENT_ENCRYPTION_KEY
+  ? crypto.createHash('sha256').update(RAW_TOKEN_ENCRYPTION_KEY).digest()
+  : crypto.randomBytes(32);
+
+if (!HAS_PERSISTENT_ENCRYPTION_KEY) {
+  console.warn(
+    'TOKEN_ENCRYPTION_KEY is not set; using an ephemeral in-memory key for this run. Set TOKEN_ENCRYPTION_KEY in Secrets for persistent token decryption across restarts.'
+  );
+}
+
+function sealMetaToken(uid: string, fbUserId: string, accessToken: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', TOKEN_SEAL_KEY, iv);
+  cipher.setAAD(Buffer.from(`${uid}:${fbUserId}`, 'utf8'));
+  const encrypted = Buffer.concat([
+    cipher.update(accessToken, 'utf8'),
+    cipher.final(),
+  ]);
+  const tag = cipher.getAuthTag();
+  return `v1:${iv.toString('base64')}:${tag.toString('base64')}:${encrypted.toString('base64')}`;
+}
+
+function unsealMetaToken(
+  uid: string,
+  fbUserId: string,
+  sealedToken: unknown
+): string | null {
+  if (typeof sealedToken !== 'string') return null;
+  const trimmed = sealedToken.trim();
+  if (trimmed.length < 20 || trimmed.length > 4096) return null;
+  const parts = trimmed.split(':');
+  if (parts.length !== 4 || parts[0] !== 'v1') return null;
+  try {
+    const iv = Buffer.from(parts[1], 'base64');
+    const tag = Buffer.from(parts[2], 'base64');
+    const ciphertext = Buffer.from(parts[3], 'base64');
+    if (iv.length !== 12 || tag.length !== 16 || ciphertext.length === 0) {
+      return null;
+    }
+    const decipher = crypto.createDecipheriv('aes-256-gcm', TOKEN_SEAL_KEY, iv);
+    decipher.setAAD(Buffer.from(`${uid}:${fbUserId}`, 'utf8'));
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([
+      decipher.update(ciphertext),
+      decipher.final(),
+    ]).toString('utf8');
+    return validateAccessTokenInput(decrypted);
+  } catch {
+    return null;
+  }
+}
+
+function isMetaTokenIssueCode(code?: number): boolean {
+  return code === 190 || code === 10 || code === 200;
+}
+
 // Load ONLY projectId for stateless verifyIdToken() (no IAM required).
 function loadFirebaseProjectId(): string {
   const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
@@ -279,7 +339,7 @@ async function createServer() {
     });
   }
 
-  // Return only the fbUserIds (never tokens) ready for uploads under the signed-in user
+  // Return only the fbUserIds (never raw tokens) ready under the signed-in user
   app.get(
     '/api/meta/accounts/ready',
     requireFirebaseAuth,
@@ -291,7 +351,53 @@ async function createServer() {
           ready.push({ fbUserId: entry.fbUserId, tokenHint: entry.tokenHint });
         }
       }
-      res.json({ accounts: ready });
+      res.json({
+        accounts: ready,
+        persistentEncryption: HAS_PERSISTENT_ENCRYPTION_KEY,
+      });
+    }
+  );
+
+  // Hydrate server RAM vault from AES-256-GCM sealed blobs stored in user's Firestore fbTokens
+  app.post(
+    '/api/meta/accounts/hydrate',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      sweepExpiredAccountTokens();
+      const items = Array.isArray(req.body?.accounts) ? req.body.accounts.slice(0, 100) : [];
+      const uid = req.uid as string;
+      const ready: { fbUserId: string; tokenHint: string }[] = [];
+      const missing: string[] = [];
+
+      for (const rawItem of items) {
+        if (!rawItem || typeof rawItem !== 'object') continue;
+        const fbUserId = isValidMetaId((rawItem as { fbUserId?: unknown }).fbUserId);
+        if (!fbUserId) continue;
+
+        const existing = accountTokenVault.get(`${uid}:${fbUserId}`);
+        if (existing && existing.uid === uid) {
+          ready.push({ fbUserId, tokenHint: existing.tokenHint });
+          continue;
+        }
+
+        const unsealed = unsealMetaToken(
+          uid,
+          fbUserId,
+          (rawItem as { sealedToken?: unknown }).sealedToken
+        );
+        if (unsealed) {
+          cacheAccountToken(uid, fbUserId, unsealed);
+          ready.push({ fbUserId, tokenHint: maskTokenHint(unsealed) });
+        } else {
+          missing.push(fbUserId);
+        }
+      }
+
+      res.json({
+        ready,
+        missing,
+        persistentEncryption: HAS_PERSISTENT_ENCRYPTION_KEY,
+      });
     }
   );
 
@@ -341,147 +447,140 @@ async function createServer() {
     }
   );
 
-  // Validate token, fetch real Facebook profile + all Pages + optional insights
-  app.post(
-    '/api/meta/sync',
-    requireFirebaseAuth,
-    async (req: AuthenticatedRequest, res: Response) => {
-      const accessToken = validateAccessTokenInput(req.body?.accessToken);
-      if (!accessToken) {
-        res.status(400).json({ error: 'Please paste a valid Facebook access token.' });
-        return;
+  // Shared Graph API profile + Pages + insights sync helper
+  async function runMetaAccountSync(uid: string, accessToken: string) {
+    const meRes = await fetchGraphJson<{ id?: string; name?: string }>(
+      '/me?fields=id,name',
+      accessToken
+    );
+
+    if (!meRes.ok || !meRes.data.id) {
+      return {
+        ok: false as const,
+        status: !meRes.ok && isMetaTokenIssueCode(meRes.code) ? 401 : 400,
+        tokenIssue: !meRes.ok ? isMetaTokenIssueCode(meRes.code) : true,
+        error: meRes.ok ? 'Unable to verify Facebook profile.' : meRes.message,
+      };
+    }
+
+    const fbUserId = String(meRes.data.id);
+    const fbUserName = String(meRes.data.name ?? 'Facebook Account');
+
+    const collectedPages: GraphAccountItem[] = [];
+    let afterCursor: string | null = null;
+    let pagesPermissionWarning = false;
+
+    for (let pageLoop = 0; pageLoop < 4; pageLoop++) {
+      const cursorQuery: string = afterCursor
+        ? `&after=${encodeURIComponent(afterCursor)}`
+        : '';
+      type AccountsPageResponse = {
+        data?: GraphAccountItem[];
+        paging?: { cursors?: { after?: string }; next?: string };
+      };
+      const pagesRes:
+        | { ok: true; data: AccountsPageResponse }
+        | { ok: false; status: number; message: string; code?: number } =
+        await fetchGraphJson<AccountsPageResponse>(
+          `/me/accounts?fields=id,name,category,username,fan_count,followers_count,is_published,access_token&limit=100${cursorQuery}`,
+          accessToken
+        );
+
+      if (!pagesRes.ok) {
+        if (pageLoop === 0) {
+          pagesPermissionWarning = true;
+          break;
+        }
+        break;
       }
 
-      const meRes = await fetchGraphJson<{ id?: string; name?: string }>(
-        '/me?fields=id,name',
-        accessToken
+      const batch = Array.isArray(pagesRes.data.data) ? pagesRes.data.data : [];
+      for (const item of batch) {
+        if (item && item.id && item.name) {
+          collectedPages.push(item);
+        }
+      }
+
+      if (
+        collectedPages.length >= MAX_PAGES_TO_FETCH ||
+        !pagesRes.data.paging?.next ||
+        !pagesRes.data.paging?.cursors?.after
+      ) {
+        break;
+      }
+      afterCursor = pagesRes.data.paging.cursors.after;
+    }
+
+    const warnings: string[] = [];
+    if (pagesPermissionWarning) {
+      warnings.push(
+        'Could not list Pages. Make sure your token includes the pages_show_list permission.'
       );
+    }
 
-      if (!meRes.ok || !meRes.data.id) {
-        res.status(400).json({
-          error: meRes.ok ? 'Unable to verify Facebook profile.' : meRes.message,
-        });
-        return;
-      }
+    let missingInsightsCount = 0;
+    const normalizedPages = await Promise.all(
+      collectedPages.slice(0, MAX_PAGES_TO_FETCH).map(async (item, index) => {
+        const followers = Math.max(
+          0,
+          Math.round(
+            typeof item.followers_count === 'number'
+              ? item.followers_count
+              : typeof item.fan_count === 'number'
+              ? item.fan_count
+              : 0
+          )
+        );
 
-      const fbUserId = String(meRes.data.id);
-      const fbUserName = String(meRes.data.name ?? 'Facebook Account');
-
-      // Fetch managed Facebook Pages (handles cursor pagination cleanly)
-      const collectedPages: GraphAccountItem[] = [];
-      let afterCursor: string | null = null;
-      let pagesPermissionWarning = false;
-
-      for (let pageLoop = 0; pageLoop < 4; pageLoop++) {
-        const cursorQuery: string = afterCursor
-          ? `&after=${encodeURIComponent(afterCursor)}`
-          : '';
-        type AccountsPageResponse = {
-          data?: GraphAccountItem[];
-          paging?: { cursors?: { after?: string }; next?: string };
+        let metrics = {
+          reach30d: 0,
+          views30d: 0,
+          reelsCount: 0,
+          engagementRate: 0,
+          insightsWarning: false,
         };
-        const pagesRes:
-          | { ok: true; data: AccountsPageResponse }
-          | { ok: false; status: number; message: string; code?: number } =
-          await fetchGraphJson<AccountsPageResponse>(
-            `/me/accounts?fields=id,name,category,username,fan_count,followers_count,is_published,access_token&limit=100${cursorQuery}`,
-            accessToken
-          );
 
-        if (!pagesRes.ok) {
-          if (pageLoop === 0) {
-            pagesPermissionWarning = true;
-            break;
-          }
-          break;
+        if (item.access_token && index < MAX_INSIGHTS_CONCURRENCY) {
+          metrics = await fetchPageOptionalMetrics(item.id, item.access_token);
+          if (metrics.insightsWarning) missingInsightsCount += 1;
         }
 
-        const batch = Array.isArray(pagesRes.data.data) ? pagesRes.data.data : [];
-        for (const item of batch) {
-          if (item && item.id && item.name) {
-            collectedPages.push(item);
-          }
-        }
+        return {
+          fbPageId: String(item.id),
+          name: String(item.name).slice(0, 120),
+          handle: item.username ? `@${String(item.username).replace(/^@/, '')}` : '',
+          category: String(item.category ?? 'General').slice(0, 60),
+          status: item.is_published === false ? ('paused' as const) : ('active' as const),
+          followers,
+          reach30d: metrics.reach30d,
+          views30d: metrics.views30d,
+          engagementRate: metrics.engagementRate,
+          reelsCount: metrics.reelsCount,
+        };
+      })
+    );
 
-        if (
-          collectedPages.length >= MAX_PAGES_TO_FETCH ||
-          !pagesRes.data.paging?.next ||
-          !pagesRes.data.paging?.cursors?.after
-        ) {
-          break;
-        }
-        afterCursor = pagesRes.data.paging.cursors.after;
-      }
-
-      const warnings: string[] = [];
-      if (pagesPermissionWarning) {
-        warnings.push(
-          'Could not list Pages. Make sure your token includes the pages_show_list permission.'
-        );
-      }
-
-      let missingInsightsCount = 0;
-      const normalizedPages = await Promise.all(
-        collectedPages.slice(0, MAX_PAGES_TO_FETCH).map(async (item, index) => {
-          const followers = Math.max(
-            0,
-            Math.round(
-              typeof item.followers_count === 'number'
-                ? item.followers_count
-                : typeof item.fan_count === 'number'
-                ? item.fan_count
-                : 0
-            )
-          );
-
-          let metrics = {
-            reach30d: 0,
-            views30d: 0,
-            reelsCount: 0,
-            engagementRate: 0,
-            insightsWarning: false,
-          };
-
-          // Fetch insights for first batch of pages using each page's own access token
-          if (item.access_token && index < MAX_INSIGHTS_CONCURRENCY) {
-            metrics = await fetchPageOptionalMetrics(item.id, item.access_token);
-            if (metrics.insightsWarning) missingInsightsCount += 1;
-          }
-
-          return {
-            fbPageId: String(item.id),
-            name: String(item.name).slice(0, 120),
-            handle: item.username ? `@${String(item.username).replace(/^@/, '')}` : '',
-            category: String(item.category ?? 'General').slice(0, 60),
-            status: item.is_published === false ? ('paused' as const) : ('active' as const),
-            followers,
-            reach30d: metrics.reach30d,
-            views30d: metrics.views30d,
-            engagementRate: metrics.engagementRate,
-            reelsCount: metrics.reelsCount,
-          };
-        })
+    if (missingInsightsCount > 0) {
+      warnings.push(
+        'Some page insights could not be loaded. Add read_insights and pages_read_engagement permissions to your token for full reach and views.'
       );
+    }
 
-      if (missingInsightsCount > 0) {
-        warnings.push(
-          'Some page insights could not be loaded. Add read_insights and pages_read_engagement permissions to your token for full reach and views.'
-        );
-      }
+    if (!pagesPermissionWarning && normalizedPages.length === 0) {
+      warnings.push(
+        'Token is valid, but Facebook returned 0 Pages for this account. Verify pages_show_list permission and Page selection.'
+      );
+    }
 
-      if (!pagesPermissionWarning && normalizedPages.length === 0) {
-        warnings.push(
-          'Token is valid, but Facebook returned 0 Pages for this account. Verify pages_show_list permission and Page selection.'
-        );
-      }
+    let sealedToken: string | undefined;
+    if (/^\d{5,32}$/.test(fbUserId)) {
+      cacheAccountToken(uid, fbUserId, accessToken);
+      sealedToken = sealMetaToken(uid, fbUserId, accessToken);
+    }
 
-      // Cache verified token in server memory for this user + FB account
-      if (req.uid && /^\d{5,32}$/.test(fbUserId)) {
-        cacheAccountToken(req.uid, fbUserId, accessToken);
-      }
-
-      // Never return raw user or page access tokens to the client
-      res.json({
+    return {
+      ok: true as const,
+      payload: {
         account: {
           fbUserId,
           name: fbUserName,
@@ -490,7 +589,81 @@ async function createServer() {
         },
         pages: normalizedPages,
         warnings,
-      });
+        sealedToken: sealedToken ?? null,
+        persistentEncryption: HAS_PERSISTENT_ENCRYPTION_KEY,
+      },
+    };
+  }
+
+  // Validate a freshly pasted token, cache in RAM, seal with AES-256-GCM, and sync Pages
+  app.post(
+    '/api/meta/sync',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const accessToken = validateAccessTokenInput(req.body?.accessToken);
+      if (!accessToken) {
+        res.status(400).json({
+          tokenIssue: true,
+          error: 'Please paste a valid Facebook access token.',
+        });
+        return;
+      }
+
+      const result = await runMetaAccountSync(req.uid as string, accessToken);
+      if (!result.ok) {
+        res.status(result.status).json({
+          tokenIssue: result.tokenIssue,
+          error: result.error,
+        });
+        return;
+      }
+      res.json(result.payload);
+    }
+  );
+
+  // One-click sync using stored sealed token (or RAM cache) — never prompts unless token fails
+  app.post(
+    '/api/meta/accounts/sync-saved',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const fbUserId = isValidMetaId(req.body?.fbUserId);
+      if (!fbUserId) {
+        res.status(400).json({
+          tokenIssue: true,
+          error: 'Missing Facebook account ID. Please connect with a token.',
+        });
+        return;
+      }
+
+      const uid = req.uid as string;
+      sweepExpiredAccountTokens();
+      let accessToken = accountTokenVault.get(`${uid}:${fbUserId}`)?.accessToken ?? null;
+      if (!accessToken) {
+        accessToken = unsealMetaToken(uid, fbUserId, req.body?.sealedToken);
+      }
+
+      if (!accessToken) {
+        res.status(401).json({
+          tokenIssue: true,
+          error:
+            'Stored token is unavailable or could not be decrypted. Please enter your token once to reconnect.',
+        });
+        return;
+      }
+
+      const result = await runMetaAccountSync(uid, accessToken);
+      if (!result.ok) {
+        if (result.tokenIssue) {
+          accountTokenVault.delete(`${uid}:${fbUserId}`);
+        }
+        res.status(result.status).json({
+          tokenIssue: result.tokenIssue,
+          error: result.error,
+        });
+        return;
+      }
+
+      res.json(result.payload);
     }
   );
 
@@ -636,29 +809,41 @@ async function createServer() {
 
       const providedToken = validateAccessTokenInput(req.body?.accessToken);
       const fbUserId = isValidMetaId(req.body?.fbUserId);
+      const uid = req.uid as string;
       let accessToken = providedToken;
+      let updatedSealedToken: string | null = null;
+      let updatedTokenHint: string | null = null;
 
-      if (!accessToken && fbUserId && req.uid) {
+      if (!accessToken && fbUserId) {
         sweepExpiredAccountTokens();
-        const cached = accountTokenVault.get(`${req.uid}:${fbUserId}`);
-        if (cached && cached.uid === req.uid) {
+        const cached = accountTokenVault.get(`${uid}:${fbUserId}`);
+        if (cached && cached.uid === uid) {
           accessToken = cached.accessToken;
+        } else {
+          const unsealed = unsealMetaToken(uid, fbUserId, req.body?.sealedToken);
+          if (unsealed) {
+            cacheAccountToken(uid, fbUserId, unsealed);
+            accessToken = unsealed;
+          }
         }
       }
 
       if (!accessToken) {
-        res.status(400).json({
+        res.status(401).json({
+          tokenIssue: true,
           error:
-            'No active token session found for this account. Paste the token once below or click Sync / Check in Accounts.',
+            'No active stored token found for this account. Please paste your token once below to reconnect.',
         });
         return;
       }
 
-      // If user supplied a fresh token override for a known account, update the session cache
-      if (providedToken && fbUserId && req.uid) {
+      // If user supplied a fresh token override for a known account, verify, cache, and seal it
+      if (providedToken && fbUserId) {
         const meCheck = await fetchGraphJson<{ id?: string }>('/me?fields=id', providedToken);
         if (meCheck.ok && String(meCheck.data.id ?? '') === fbUserId) {
-          cacheAccountToken(req.uid, fbUserId, providedToken);
+          cacheAccountToken(uid, fbUserId, providedToken);
+          updatedSealedToken = sealMetaToken(uid, fbUserId, providedToken);
+          updatedTokenHint = maskTokenHint(providedToken);
         }
       }
 
@@ -685,7 +870,12 @@ async function createServer() {
           pageAccessToken = accessToken;
           pageName = String(mePageRes.data.name ?? pageName).slice(0, 120);
         } else {
-          res.status(400).json({
+          const isTokenErr = !directPageRes.ok && isMetaTokenIssueCode(directPageRes.code);
+          if (isTokenErr && fbUserId && !providedToken) {
+            accountTokenVault.delete(`${uid}:${fbUserId}`);
+          }
+          res.status(isTokenErr ? 401 : 400).json({
+            tokenIssue: isTokenErr || directPageRes.ok,
             error: directPageRes.ok
               ? 'Could not retrieve a Page access token for this Page. Make sure your token includes pages_show_list, pages_read_engagement, and pages_manage_posts.'
               : directPageRes.message,
@@ -703,7 +893,12 @@ async function createServer() {
       });
 
       if (!startRes.ok || !startRes.data.video_id || !startRes.data.upload_url) {
-        res.status(startRes.ok ? 400 : startRes.status >= 500 ? 500 : 400).json({
+        const isTokenErr = !startRes.ok && isMetaTokenIssueCode(startRes.code);
+        if (isTokenErr && fbUserId && !providedToken) {
+          accountTokenVault.delete(`${uid}:${fbUserId}`);
+        }
+        res.status(isTokenErr ? 401 : startRes.ok ? 400 : startRes.status >= 500 ? 500 : 400).json({
+          tokenIssue: isTokenErr || startRes.ok,
           error: startRes.ok
             ? 'Facebook did not return a Reel upload session. Check pages_manage_posts permission.'
             : startRes.message,
@@ -721,7 +916,7 @@ async function createServer() {
 
       const sessionId = crypto.randomBytes(24).toString('hex');
       reelSessions.set(sessionId, {
-        uid: req.uid as string,
+        uid,
         pageId,
         pageName,
         pageAccessToken,
@@ -735,6 +930,8 @@ async function createServer() {
         sessionId,
         videoId: String(startRes.data.video_id).slice(0, 120),
         pageName,
+        sealedToken: updatedSealedToken,
+        tokenHint: updatedTokenHint,
       });
     }
   );

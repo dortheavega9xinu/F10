@@ -13,7 +13,9 @@ import {
 } from 'lucide-react';
 import { auth } from '../firebase';
 import {
+  fetchSealedTokens,
   fetchWorkspaceData,
+  hydrateServerTokens,
   type FbAccount,
   type FbPage,
 } from '../workspaceApi';
@@ -53,6 +55,8 @@ export function WorkspaceShell({
 
   const [accounts, setAccounts] = useState<FbAccount[]>([]);
   const [pages, setPages] = useState<FbPage[]>([]);
+  const [sealedTokens, setSealedTokens] = useState<Map<string, string>>(() => new Map());
+  const [readyTokenHints, setReadyTokenHints] = useState<Map<string, string>>(() => new Map());
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -70,9 +74,26 @@ export function WorkspaceShell({
       }
       setLoadError('');
       try {
-        const data = await fetchWorkspaceData(user.uid);
+        const [data, tokenRecords] = await Promise.all([
+          fetchWorkspaceData(user.uid),
+          fetchSealedTokens(user.uid),
+        ]);
         setAccounts(data.accounts);
         setPages(data.pages);
+
+        const sealedMap = new Map<string, string>();
+        for (const rec of tokenRecords) {
+          sealedMap.set(rec.fbUserId, rec.sealedToken);
+        }
+        setSealedTokens(sealedMap);
+
+        const hydrated = await hydrateServerTokens(tokenRecords);
+        const hintMap = new Map<string, string>();
+        for (const item of hydrated.ready) {
+          hintMap.set(item.fbUserId, item.tokenHint);
+        }
+        setReadyTokenHints(hintMap);
+
         if (toastMsg) showToast(toastMsg);
       } catch {
         setLoadError('Unable to load workspace data. Please try refreshing.');
@@ -346,7 +367,10 @@ export function WorkspaceShell({
               userId={user.uid}
               accounts={accounts}
               pages={pages}
+              sealedTokens={sealedTokens}
+              readyTokenHints={readyTokenHints}
               onOpenAccounts={() => setTab('accounts')}
+              onReload={(msg) => loadWorkspace(true, msg)}
               onNotify={(msg) => showToast(msg)}
             />
           ) : tab === 'accounts' ? (
@@ -354,6 +378,8 @@ export function WorkspaceShell({
               userId={user.uid}
               accounts={accounts}
               pages={pages}
+              sealedTokens={sealedTokens}
+              readyTokenHints={readyTokenHints}
               onReload={(msg) => loadWorkspace(true, msg)}
             />
           ) : (

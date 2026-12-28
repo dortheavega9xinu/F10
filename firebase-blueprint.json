@@ -180,6 +180,20 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "FacebookTokenVault": {
+      "title": "FacebookTokenVault",
+      "description": "Server-sealed AES-256-GCM encrypted Meta access token record owned strictly by the user. Never contains plaintext tokens.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fbUserId": { "type": "string", "minLength": 5, "maxLength": 32, "pattern": "^[0-9]+$" },
+        "sealedToken": { "type": "string", "minLength": 20, "maxLength": 4096 },
+        "tokenHint": { "type": "string", "maxLength": 16 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "fbUserId", "sealedToken", "updatedAt"]
     }
   },
   "firestore": {
@@ -194,6 +208,10 @@
     "/users/{userId}/fbAccounts/{accountId}": {
       "schema": { "$ref": "#/entities/FacebookAccount" },
       "description": "Linked Facebook accounts scoped strictly to the owning user."
+    },
+    "/users/{userId}/fbTokens/{accountId}": {
+      "schema": { "$ref": "#/entities/FacebookTokenVault" },
+      "description": "Server-sealed AES-256-GCM encrypted Meta token records scoped strictly to the owning user."
     },
     "/users/{userId}/fbPages/{pageId}": {
       "schema": { "$ref": "#/entities/FacebookPage" },

@@ -163,6 +163,17 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidFbTokenVault(data, userId, accountId) {
+      return data.keys().hasAll(['id', 'ownerId', 'fbUserId', 'sealedToken', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'fbUserId', 'sealedToken', 'tokenHint', 'updatedAt'])
+        && data.id is string && data.id == accountId && isValidId(data.id)
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
+        && data.fbUserId is string && data.fbUserId.size() >= 5 && data.fbUserId.size() <= 32 && data.fbUserId.matches('^[0-9]+$')
+        && data.sealedToken is string && data.sealedToken.size() >= 20 && data.sealedToken.size() <= 4096 && data.sealedToken.matches('^v1:[A-Za-z0-9+/=_-]+:[A-Za-z0-9+/=_-]+:[A-Za-z0-9+/=_-]+$')
+        && (!('tokenHint' in data) || (data.tokenHint is string && data.tokenHint.size() <= 16))
+        && data.updatedAt is timestamp;
+    }
+
     // Zero-PII single-document email existence lookup (keyed by SHA-256 hex digest).
     match /loginLookup/{emailHash} {
       allow get: if isValidEmailHash(emailHash);
@@ -232,6 +243,28 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'name', 'fbUserId', 'contact', 'tokenHint', 'connectionType', 'status', 'lastCheckedAt', 'updatedAt'
           ]);
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(accountId) && request.auth.uid == userId;
+      }
+
+      // Server-sealed AES-256-GCM encrypted Meta access token records (never plaintext)
+      match /fbTokens/{accountId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(accountId) && request.auth.uid == userId;
+        allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId && resource.data.ownerId == request.auth.uid;
+        allow create: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(accountId)
+          && request.auth.uid == userId
+          && isValidFbTokenVault(incoming(), userId, accountId)
+          && incoming().updatedAt == request.time;
+        allow update: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(accountId)
+          && request.auth.uid == userId
+          && isValidFbTokenVault(incoming(), userId, accountId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['fbUserId', 'sealedToken', 'tokenHint', 'updatedAt']);
         allow delete: if isSignedIn() && isValidId(userId) && isValidId(accountId) && request.auth.uid == userId;
       }
 

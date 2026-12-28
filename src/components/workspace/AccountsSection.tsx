@@ -21,9 +21,12 @@ import { CustomSelect } from '../ui/CustomSelect';
 import {
   addFbPage,
   callMetaSyncApi,
+  deleteSealedToken,
   forgetMetaAccountToken,
+  MetaTokenError,
   removeFbPage,
   saveSyncedMetaAccount,
+  syncSavedMetaAccount,
   unlinkFbAccountCascade,
   updateFbAccountStatus,
   type FbAccount,
@@ -36,6 +39,8 @@ interface AccountsSectionProps {
   userId: string;
   accounts: FbAccount[];
   pages: FbPage[];
+  sealedTokens: Map<string, string>;
+  readyTokenHints: Map<string, string>;
   onReload: (toast?: string) => Promise<void>;
 }
 
@@ -95,6 +100,8 @@ export function AccountsSection({
   userId,
   accounts,
   pages,
+  sealedTokens,
+  readyTokenHints,
   onReload,
 }: AccountsSectionProps) {
   const [searchQuery, setSearchQuery] = useState('');
@@ -166,13 +173,69 @@ export function AccountsSection({
     });
   }, [accounts, searchQuery, statusFilter]);
 
-  const openConnectTokenModal = (target: FbAccount | null = null) => {
+  const openConnectTokenModal = (
+    target: FbAccount | null = null,
+    initialError = ''
+  ) => {
     setTokenTargetAccount(target);
     setTokenLabel(target?.name ?? '');
     setTokenInput('');
     setShowToken(false);
-    setTokenError('');
+    setTokenError(initialError);
     setTokenModalOpen(true);
+  };
+
+  // One-click sync using stored sealed token; opens modal ONLY if token is missing or rejected by Meta
+  const handleSyncAccount = async (account: FbAccount) => {
+    const fbUserId = account.fbUserId;
+    const hasStored = Boolean(
+      fbUserId && (readyTokenHints.has(fbUserId) || sealedTokens.has(fbUserId))
+    );
+    if (!fbUserId || !hasStored) {
+      openConnectTokenModal(
+        account,
+        'No active stored token found for this account. Paste your token once to save & sync it.'
+      );
+      return;
+    }
+
+    setBusyAccountId(account.id);
+    try {
+      const syncResult = await syncSavedMetaAccount({
+        fbUserId,
+        sealedToken: sealedTokens.get(fbUserId),
+      });
+      const saved = await saveSyncedMetaAccount({
+        userId,
+        syncResult,
+        customLabel: account.name,
+        existingAccount: account,
+        existingPages: pages,
+      });
+      setSyncWarnings(syncResult.warnings);
+      setExpandedAccountId(saved.accountId);
+      await onReload(
+        `Synced ${syncResult.account.name} — ${saved.syncedPagesCount} page(s) updated.`
+      );
+    } catch (err) {
+      if (err instanceof MetaTokenError && err.tokenIssue) {
+        try {
+          await updateFbAccountStatus(userId, account.id, 'token_expiring');
+        } catch {
+          // Ignore status update error so user still sees the prompt
+        }
+        await onReload();
+        openConnectTokenModal(account, err.message);
+      } else {
+        setSyncWarnings([
+          err instanceof Error
+            ? err.message
+            : 'Could not sync this account right now. Please try again.',
+        ]);
+      }
+    } finally {
+      setBusyAccountId(null);
+    }
   };
 
   const handleTokenSubmit = async (e: FormEvent) => {
@@ -224,8 +287,11 @@ export function AccountsSection({
     setBusyAccountId(account.id);
     try {
       await updateFbAccountStatus(userId, account.id, nextStatus);
-      if (nextStatus === 'disconnected' && account.fbUserId) {
-        await forgetMetaAccountToken(account.fbUserId);
+      if (nextStatus === 'disconnected') {
+        await deleteSealedToken(userId, account.id);
+        if (account.fbUserId) {
+          await forgetMetaAccountToken(account.fbUserId);
+        }
       }
       const label =
         nextStatus === 'connected' ? 'marked connected' : 'disconnected';
@@ -488,11 +554,24 @@ export function AccountsSection({
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      onClick={() => openConnectTokenModal(account)}
-                      className="min-h-[36px] px-3 rounded-lg border border-[#E2E8F0] bg-white hover:bg-[#F7F9FC] text-xs font-medium text-[#0B1220] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                      disabled={isBusy}
+                      onClick={() => void handleSyncAccount(account)}
+                      className="min-h-[36px] px-3 rounded-lg border border-[#E2E8F0] bg-white hover:bg-[#F7F9FC] text-xs font-medium text-[#0B1220] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
                     >
-                      <RefreshCw className="w-3.5 h-3.5 text-[#1D4ED8]" aria-hidden="true" />
-                      <span>Sync / Check</span>
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 text-[#1D4ED8] ${isBusy ? 'animate-spin' : ''}`}
+                        aria-hidden="true"
+                      />
+                      <span>{isBusy ? 'Syncing...' : 'Sync / Check'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => openConnectTokenModal(account)}
+                      className="min-h-[36px] px-3 rounded-lg border border-[#E2E8F0] bg-white hover:bg-[#F7F9FC] text-xs font-medium text-[#526075] hover:text-[#0B1220] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Token</span>
                     </button>
 
                     <button

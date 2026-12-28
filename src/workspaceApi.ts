@@ -73,6 +73,27 @@ export interface SyncMetaResult {
   };
   pages: SyncedMetaPage[];
   warnings: string[];
+  sealedToken?: string | null;
+  persistentEncryption?: boolean;
+}
+
+export interface FbTokenVaultRecord {
+  id: string;
+  ownerId: string;
+  fbUserId: string;
+  sealedToken: string;
+  tokenHint?: string;
+}
+
+export class MetaTokenError extends Error {
+  tokenIssue: boolean;
+  status: number;
+  constructor(message: string, tokenIssue: boolean, status = 400) {
+    super(message);
+    this.name = 'MetaTokenError';
+    this.tokenIssue = tokenIssue;
+    this.status = status;
+  }
 }
 
 function makeDocId(prefix: string): string {
@@ -114,7 +135,167 @@ export async function callMetaSyncApi(accessToken: string): Promise<SyncMetaResu
       typeof payload === 'object' && payload !== null && 'error' in payload
         ? String((payload as { error: unknown }).error)
         : `Could not verify Facebook token (status ${res.status}).`;
-    throw new Error(errMsg);
+    const isTokenIssue =
+      typeof payload === 'object' && payload !== null && 'tokenIssue' in payload
+        ? Boolean((payload as { tokenIssue: unknown }).tokenIssue)
+        : res.status === 401;
+    throw new MetaTokenError(errMsg, isTokenIssue, res.status);
+  }
+
+  return payload as SyncMetaResult;
+}
+
+export async function fetchSealedTokens(
+  userId: string
+): Promise<FbTokenVaultRecord[]> {
+  const path = `users/${userId}/fbTokens`;
+  try {
+    const q = query(
+      collection(db, path),
+      where('ownerId', '==', userId),
+      limit(100)
+    );
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((docSnap) => {
+        const d = docSnap.data();
+        return {
+          id: String(d.id ?? docSnap.id),
+          ownerId: String(d.ownerId ?? userId),
+          fbUserId: String(d.fbUserId ?? ''),
+          sealedToken: String(d.sealedToken ?? ''),
+          tokenHint: typeof d.tokenHint === 'string' ? d.tokenHint : undefined,
+        };
+      })
+      .filter((item) => item.fbUserId && item.sealedToken);
+  } catch {
+    return [];
+  }
+}
+
+export async function saveSealedToken(params: {
+  userId: string;
+  accountId: string;
+  fbUserId: string;
+  sealedToken: string;
+  tokenHint?: string;
+}): Promise<void> {
+  const cleanFbUserId = params.fbUserId.trim();
+  if (!/^\d{5,32}$/.test(cleanFbUserId)) return;
+  if (!params.sealedToken.startsWith('v1:')) return;
+
+  const path = `users/${params.userId}/fbTokens/${params.accountId}`;
+  const payload: Record<string, unknown> = {
+    id: params.accountId,
+    ownerId: params.userId,
+    fbUserId: cleanFbUserId,
+    sealedToken: params.sealedToken.slice(0, 4096),
+    updatedAt: serverTimestamp(),
+  };
+  if (params.tokenHint) {
+    payload.tokenHint = params.tokenHint.slice(0, 16);
+  }
+
+  try {
+    await setDoc(doc(db, path), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteSealedToken(
+  userId: string,
+  accountId: string
+): Promise<void> {
+  const path = `users/${userId}/fbTokens/${accountId}`;
+  try {
+    await deleteDoc(doc(db, path));
+  } catch {
+    // Ignore missing doc on delete
+  }
+}
+
+export async function hydrateServerTokens(
+  records: FbTokenVaultRecord[]
+): Promise<{
+  ready: ReadyMetaAccount[];
+  missing: string[];
+  persistentEncryption: boolean;
+}> {
+  if (records.length === 0) {
+    return { ready: [], missing: [], persistentEncryption: true };
+  }
+  try {
+    const idToken = await getFreshFirebaseIdToken();
+    const res = await fetch('/api/meta/accounts/hydrate', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        accounts: records.map((r) => ({
+          fbUserId: r.fbUserId,
+          sealedToken: r.sealedToken,
+        })),
+      }),
+    });
+    if (!res.ok) {
+      return { ready: [], missing: [], persistentEncryption: false };
+    }
+    const payload = (await res.json()) as {
+      ready?: ReadyMetaAccount[];
+      missing?: string[];
+      persistentEncryption?: boolean;
+    };
+    return {
+      ready: Array.isArray(payload.ready) ? payload.ready : [],
+      missing: Array.isArray(payload.missing) ? payload.missing : [],
+      persistentEncryption: Boolean(payload.persistentEncryption),
+    };
+  } catch {
+    return { ready: [], missing: [], persistentEncryption: false };
+  }
+}
+
+export async function syncSavedMetaAccount(params: {
+  fbUserId: string;
+  sealedToken?: string;
+}): Promise<SyncMetaResult> {
+  const idToken = await getFreshFirebaseIdToken();
+  const body: Record<string, string> = {
+    fbUserId: params.fbUserId.trim(),
+  };
+  if (params.sealedToken) {
+    body.sealedToken = params.sealedToken;
+  }
+
+  const res = await fetch('/api/meta/accounts/sync-saved', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(body),
+  });
+
+  let payload: unknown = null;
+  try {
+    payload = await res.json();
+  } catch {
+    payload = null;
+  }
+
+  if (!res.ok) {
+    const errMsg =
+      typeof payload === 'object' && payload !== null && 'error' in payload
+        ? String((payload as { error: unknown }).error)
+        : `Could not sync Facebook account (status ${res.status}).`;
+    const isTokenIssue =
+      typeof payload === 'object' && payload !== null && 'tokenIssue' in payload
+        ? Boolean((payload as { tokenIssue: unknown }).tokenIssue)
+        : res.status === 401;
+    throw new MetaTokenError(errMsg, isTokenIssue, res.status);
   }
 
   return payload as SyncMetaResult;
@@ -166,6 +347,17 @@ export async function saveSyncedMetaAccount(params: {
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, accountPath);
     }
+  }
+
+  // Persist server-sealed AES-256-GCM ciphertext (never plaintext token)
+  if (syncResult.sealedToken) {
+    await saveSealedToken({
+      userId,
+      accountId,
+      fbUserId: syncResult.account.fbUserId,
+      sealedToken: syncResult.sealedToken,
+      tokenHint: syncResult.account.tokenHint,
+    });
   }
 
   // Step 2: Upsert all synced Facebook Pages in batches (<= 400 ops per batch)
@@ -388,6 +580,7 @@ export async function unlinkFbAccountCascade(
   const path = `users/${userId}/fbAccounts/${accountId}`;
   const batch = writeBatch(db);
   batch.delete(doc(db, path));
+  batch.delete(doc(db, `users/${userId}/fbTokens/${accountId}`));
   childPageIds.forEach((pageId) => {
     batch.delete(doc(db, `users/${userId}/fbPages/${pageId}`));
   });
@@ -554,14 +747,24 @@ export async function forgetMetaAccountToken(fbUserId?: string): Promise<void> {
 export async function startMetaReelUpload(params: {
   pageId: string;
   fbUserId?: string;
+  sealedToken?: string;
   accessToken?: string;
-}): Promise<{ sessionId: string; videoId: string; pageName: string }> {
+}): Promise<{
+  sessionId: string;
+  videoId: string;
+  pageName: string;
+  sealedToken?: string | null;
+  tokenHint?: string | null;
+}> {
   const idToken = await getFreshFirebaseIdToken();
   const body: Record<string, string> = {
     pageId: params.pageId.trim(),
   };
   if (params.fbUserId?.trim()) {
     body.fbUserId = params.fbUserId.trim();
+  }
+  if (params.sealedToken?.trim()) {
+    body.sealedToken = params.sealedToken.trim();
   }
   if (params.accessToken?.trim()) {
     body.accessToken = params.accessToken.trim();
@@ -588,10 +791,20 @@ export async function startMetaReelUpload(params: {
       typeof payload === 'object' && payload !== null && 'error' in payload
         ? String((payload as { error: unknown }).error)
         : `Failed to start Reel upload session (status ${res.status}).`;
-    throw new Error(errMsg);
+    const isTokenIssue =
+      typeof payload === 'object' && payload !== null && 'tokenIssue' in payload
+        ? Boolean((payload as { tokenIssue: unknown }).tokenIssue)
+        : res.status === 401;
+    throw new MetaTokenError(errMsg, isTokenIssue, res.status);
   }
 
-  return payload as { sessionId: string; videoId: string; pageName: string };
+  return payload as {
+    sessionId: string;
+    videoId: string;
+    pageName: string;
+    sealedToken?: string | null;
+    tokenHint?: string | null;
+  };
 }
 
 export async function uploadMetaReelBinary(params: {

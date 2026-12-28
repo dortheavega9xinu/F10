@@ -13,6 +13,7 @@ import {
   getDocs,
   getFirestore,
   increment,
+  initializeFirestore,
   limit,
   orderBy,
   query,
@@ -20,6 +21,7 @@ import {
   setDoc,
   updateDoc,
   writeBatch,
+  type Firestore,
   type Timestamp,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
@@ -37,7 +39,21 @@ function getProvisionerApp(): FirebaseApp {
   );
 }
 
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+function initDatabase(firebaseApp: FirebaseApp): Firestore {
+  try {
+    return initializeFirestore(
+      firebaseApp,
+      {
+        experimentalAutoDetectLongPolling: true,
+      },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
+  }
+}
+
+export const db = initDatabase(app);
 export const auth = getAuth(app);
 
 export type UserRole = 'member' | 'admin';
