@@ -21,6 +21,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { CustomSelect, type SelectDotTone } from '../ui/CustomSelect';
 import {
   cancelMetaReelUpload,
   deleteReelPost,
@@ -490,23 +491,30 @@ export function PostSection({
                 >
                   Target Facebook Page
                 </label>
-                <select
+                <CustomSelect
                   id="reel-target-page"
                   value={selectedPageDocId}
                   disabled={isBusy}
-                  onChange={(e) => setSelectedPageDocId(e.target.value)}
-                  className="w-full min-h-[42px] rounded-lg border border-[#DCE3EC] bg-[#F7F9FC] px-3 text-sm text-[#0B1220] focus:bg-white focus:border-[#1D4ED8] focus:outline-none disabled:opacity-60"
-                >
-                  {publishablePages.map((pg) => {
+                  onChange={(val) => setSelectedPageDocId(val)}
+                  searchPlaceholder="Search page name or ID..."
+                  menuMinWidth={320}
+                  options={publishablePages.map((pg) => {
                     const accName = accountById.get(pg.accountId)?.name;
-                    return (
-                      <option key={pg.id} value={pg.id}>
-                        {pg.name}
-                        {accName ? ` — ${accName}` : ''} (ID: {pg.fbPageId})
-                      </option>
-                    );
+                    const dotTone: SelectDotTone =
+                      pg.status === 'active'
+                        ? 'green'
+                        : pg.status === 'paused'
+                        ? 'amber'
+                        : 'red';
+                    return {
+                      value: pg.id,
+                      label: pg.name,
+                      description: accName ? `Account: ${accName}` : undefined,
+                      meta: pg.fbPageId ? `ID: ${pg.fbPageId}` : undefined,
+                      dotTone,
+                    };
                   })}
-                </select>
+                />
               </div>
 
               {/* Connected Token Status (or one-time paste if server restarted) */}

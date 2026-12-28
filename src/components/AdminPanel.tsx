@@ -17,6 +17,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { CustomSelect } from './ui/CustomSelect';
 import {
   auth,
   createAccountAsAdmin,
@@ -1070,16 +1071,26 @@ export function AdminPanel({ user, onNavigateHome, onNavigateWorkspace }: AdminP
                 >
                   Role
                 </label>
-                <select
+                <CustomSelect<UserRole>
                   id="new-role"
                   value={newRole}
                   disabled={createLoading}
-                  onChange={(e) => setNewRole(e.target.value as UserRole)}
-                  className="w-full min-h-[42px] rounded-lg border border-[#DCE3EC] bg-[#F7F9FC] px-3.5 text-sm text-[#0B1220] focus:bg-white focus:border-[#1D4ED8] focus:outline-none"
-                >
-                  <option value="member">Member</option>
-                  <option value="admin">Admin</option>
-                </select>
+                  onChange={(val) => setNewRole(val)}
+                  options={[
+                    {
+                      value: 'member',
+                      label: 'Member',
+                      description: 'Standard workspace access for Accounts, Post & Analytics',
+                      dotTone: 'slate',
+                    },
+                    {
+                      value: 'admin',
+                      label: 'Admin',
+                      description: 'Full console access and user management',
+                      dotTone: 'cobalt',
+                    },
+                  ]}
+                />
                 {newRole === 'admin' && (
                   <p className="mt-1.5 text-[11px] text-[#64748B] leading-snug">
                     After creating an Admin profile, also add their UID to the

@@ -17,6 +17,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { CustomSelect } from '../ui/CustomSelect';
 import {
   addFbPage,
   callMetaSyncApi,
@@ -966,16 +967,18 @@ export function AccountsSection({
                   >
                     Status
                   </label>
-                  <select
+                  <CustomSelect<FbPageStatus>
                     id="pg-status"
                     value={pgStatus}
-                    onChange={(e) => setPgStatus(e.target.value as FbPageStatus)}
-                    className="w-full min-h-[40px] rounded-lg border border-[#DCE3EC] bg-[#F7F9FC] px-2.5 text-sm text-[#0B1220] focus:bg-white focus:border-[#1D4ED8] focus:outline-none"
-                  >
-                    <option value="active">Active</option>
-                    <option value="paused">Paused</option>
-                    <option value="restricted">Restricted</option>
-                  </select>
+                    onChange={(val) => setPgStatus(val)}
+                    size="sm"
+                    menuMinWidth={190}
+                    options={[
+                      { value: 'active', label: 'Active', dotTone: 'green' },
+                      { value: 'paused', label: 'Paused', dotTone: 'amber' },
+                      { value: 'restricted', label: 'Restricted', dotTone: 'red' },
+                    ]}
+                  />
                 </div>
                 <div>
                   <label

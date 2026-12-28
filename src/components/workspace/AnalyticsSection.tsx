@@ -9,6 +9,7 @@ import {
   ShieldAlert,
   X,
 } from 'lucide-react';
+import { CustomSelect, type SelectDotTone } from '../ui/CustomSelect';
 import {
   updateFbPage,
   type FbAccount,
@@ -272,18 +273,36 @@ export function AnalyticsSection({
               >
                 Account:
               </label>
-              <select
+              <CustomSelect
                 id="analytics-account-select"
                 value={effectiveAccountId}
-                onChange={(e) => setSelectedAccountId(e.target.value)}
-                className="min-h-[36px] min-w-[200px] max-w-full rounded-lg border border-[#DCE3EC] bg-[#F7F9FC] px-3 text-sm text-[#0B1220] focus:bg-white focus:border-[#1D4ED8] focus:outline-none"
-              >
-                {accounts.map((acc) => (
-                  <option key={acc.id} value={acc.id}>
-                    {acc.name} ({acc.status.replace('_', ' ')})
-                  </option>
-                ))}
-              </select>
+                onChange={(val) => setSelectedAccountId(val)}
+                size="sm"
+                fullWidth={false}
+                className="min-w-[210px] max-w-full"
+                menuMinWidth={260}
+                searchPlaceholder="Search account..."
+                options={accounts.map((acc) => {
+                  const dotTone: SelectDotTone =
+                    acc.status === 'connected'
+                      ? 'green'
+                      : acc.status === 'token_expiring'
+                      ? 'amber'
+                      : 'red';
+                  const statusLabel =
+                    acc.status === 'connected'
+                      ? 'Connected'
+                      : acc.status === 'token_expiring'
+                      ? 'Expiring'
+                      : 'Disconnected';
+                  return {
+                    value: acc.id,
+                    label: acc.name,
+                    meta: statusLabel,
+                    dotTone,
+                  };
+                })}
+              />
             </div>
           )}
 
@@ -295,18 +314,30 @@ export function AnalyticsSection({
               >
                 Page:
               </label>
-              <select
+              <CustomSelect
                 id="analytics-page-select"
                 value={effectivePageId}
-                onChange={(e) => setSelectedPageId(e.target.value)}
-                className="min-h-[36px] min-w-[220px] max-w-full rounded-lg border border-[#DCE3EC] bg-[#F7F9FC] px-3 text-sm text-[#0B1220] focus:bg-white focus:border-[#1D4ED8] focus:outline-none"
-              >
-                {pages.map((pg) => (
-                  <option key={pg.id} value={pg.id}>
-                    {pg.name} — {accountNameById.get(pg.accountId)?.name ?? 'Account'}
-                  </option>
-                ))}
-              </select>
+                onChange={(val) => setSelectedPageId(val)}
+                size="sm"
+                fullWidth={false}
+                className="min-w-[230px] max-w-full"
+                menuMinWidth={290}
+                searchPlaceholder="Search page..."
+                options={pages.map((pg) => {
+                  const dotTone: SelectDotTone =
+                    pg.status === 'active'
+                      ? 'green'
+                      : pg.status === 'paused'
+                      ? 'amber'
+                      : 'red';
+                  return {
+                    value: pg.id,
+                    label: pg.name,
+                    description: accountNameById.get(pg.accountId)?.name ?? 'Account',
+                    dotTone,
+                  };
+                })}
+              />
             </div>
           )}
         </div>
@@ -639,16 +670,31 @@ export function AnalyticsSection({
                 >
                   Page status
                 </label>
-                <select
+                <CustomSelect<FbPageStatus>
                   id="edit-pg-status"
                   value={editStatus}
-                  onChange={(e) => setEditStatus(e.target.value as FbPageStatus)}
-                  className="w-full min-h-[40px] rounded-lg border border-[#DCE3EC] bg-[#F7F9FC] px-3 text-sm text-[#0B1220] focus:bg-white focus:border-[#1D4ED8] focus:outline-none"
-                >
-                  <option value="active">Active</option>
-                  <option value="paused">Paused</option>
-                  <option value="restricted">Restricted</option>
-                </select>
+                  onChange={(val) => setEditStatus(val)}
+                  options={[
+                    {
+                      value: 'active',
+                      label: 'Active',
+                      description: 'Page is healthy and publishing normally',
+                      dotTone: 'green',
+                    },
+                    {
+                      value: 'paused',
+                      label: 'Paused',
+                      description: 'Temporarily excluded from uploads',
+                      dotTone: 'amber',
+                    },
+                    {
+                      value: 'restricted',
+                      label: 'Restricted',
+                      description: 'Flagged or limited by Facebook',
+                      dotTone: 'red',
+                    },
+                  ]}
+                />
               </div>
 
               <div className="grid grid-cols-2 gap-3">

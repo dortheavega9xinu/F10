@@ -167,7 +167,7 @@ export async function checkEmailExistsInDatabase(email: string): Promise<boolean
 
 export async function checkIsAdminUser(user: User | null): Promise<boolean> {
   if (!user) return false;
-  if (user.email?.toLowerCase() === 'admin@artic.lab' && user.emailVerified) {
+  if (user.email?.toLowerCase() === 'admin@articlab.org' && user.emailVerified) {
     return true;
   }
   const path = `admins/${user.uid}`;
@@ -388,7 +388,7 @@ export async function createAccountAsAdmin(params: {
   batch.set(doc(db, 'adminEvents', eventId), {
     type: 'account_created',
     actorUid: adminUser.uid,
-    actorEmail: adminUser.email ?? 'admin@artic.lab',
+    actorEmail: adminUser.email ?? 'admin@articlab.org',
     targetUid: newUid,
     targetEmail: normalizedEmail,
     summary: `Created ${params.role} account for ${cleanName} (${normalizedEmail}).`,
@@ -435,7 +435,7 @@ export async function updateAccountStatusAsAdmin(params: {
   batch.set(doc(db, 'adminEvents', eventId), {
     type: isActivating ? 'account_activated' : 'account_suspended',
     actorUid: adminUser.uid,
-    actorEmail: adminUser.email ?? 'admin@artic.lab',
+    actorEmail: adminUser.email ?? 'admin@articlab.org',
     targetUid: params.target.uid,
     targetEmail: params.target.email,
     summary: isActivating
@@ -467,7 +467,7 @@ export async function updateAccountRoleAsAdmin(params: {
   batch.set(doc(db, 'adminEvents', eventId), {
     type: 'role_updated',
     actorUid: adminUser.uid,
-    actorEmail: adminUser.email ?? 'admin@artic.lab',
+    actorEmail: adminUser.email ?? 'admin@articlab.org',
     targetUid: params.target.uid,
     targetEmail: params.target.email,
     summary: `Changed role for ${params.target.email} to ${params.nextRole}.`,
