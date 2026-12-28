@@ -1,0 +1,179 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-canvas: #f7f9fc;
+  --color-ink: #0b1220;
+  --color-ink-muted: #526075;
+  --color-line: #e2e8f0;
+  --color-cobalt: #1d4ed8;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    font-family: var(--font-sans);
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
+  }
+
+  h1,
+  h2 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-cobalt);
+    outline-offset: 2px;
+  }
+}
+
+@keyframes riseIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 22px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes hairlineExpand {
+  from {
+    opacity: 0;
+    transform: scaleX(0);
+  }
+  to {
+    opacity: 1;
+    transform: scaleX(1);
+  }
+}
+
+@keyframes railPulse {
+  0% {
+    transform: translate3d(0, -25%, 0);
+    opacity: 0;
+  }
+  15% {
+    opacity: 0.85;
+  }
+  85% {
+    opacity: 0.85;
+  }
+  100% {
+    transform: translate3d(0, 105%, 0);
+    opacity: 0;
+  }
+}
+
+@keyframes stepForward {
+  from {
+    opacity: 0;
+    transform: translate3d(18px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes stepBack {
+  from {
+    opacity: 0;
+    transform: translate3d(-18px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes inputShake {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  20%,
+  60% {
+    transform: translate3d(-6px, 0, 0);
+  }
+  40%,
+  80% {
+    transform: translate3d(6px, 0, 0);
+  }
+}
+
+@keyframes cardEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 18px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.anim-rise {
+  opacity: 0;
+  animation: riseIn 900ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.anim-delay-1 {
+  animation-delay: 120ms;
+}
+
+.anim-delay-2 {
+  animation-delay: 260ms;
+}
+
+.anim-line {
+  opacity: 0;
+  transform-origin: center;
+  animation: hairlineExpand 1000ms cubic-bezier(0.16, 1, 0.3, 1) 340ms forwards;
+}
+
+.anim-rail-pulse {
+  animation: railPulse var(--rail-duration, 6.5s) cubic-bezier(0.45, 0, 0.55, 1) infinite;
+  animation-delay: var(--rail-delay, 0s);
+}
+
+.anim-card-enter {
+  animation: cardEnter 520ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.anim-step-forward {
+  animation: stepForward 340ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.anim-step-back {
+  animation: stepBack 340ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.anim-shake {
+  animation: inputShake 360ms cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .anim-rise,
+  .anim-line,
+  .anim-card-enter,
+  .anim-step-forward,
+  .anim-step-back,
+  .anim-shake {
+    opacity: 1 !important;
+    transform: none !important;
+    animation: none !important;
+  }
+  .anim-rail-pulse {
+    animation: none !important;
+  }
+}

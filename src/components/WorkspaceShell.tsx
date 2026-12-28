@@ -1,0 +1,372 @@
+import { useState, useEffect, useCallback } from 'react';
+import { signOut, type User } from 'firebase/auth';
+import {
+  BarChart3,
+  Check,
+  Link2,
+  LogOut,
+  Menu,
+  RefreshCw,
+  Send,
+  Shield,
+  X,
+} from 'lucide-react';
+import { auth } from '../firebase';
+import {
+  fetchWorkspaceData,
+  type FbAccount,
+  type FbPage,
+} from '../workspaceApi';
+import { PostSection } from './workspace/PostSection';
+import { AccountsSection } from './workspace/AccountsSection';
+import { AnalyticsSection } from './workspace/AnalyticsSection';
+
+export type WorkspaceTab = 'post' | 'accounts' | 'analytics';
+
+interface WorkspaceShellProps {
+  user: User;
+  isAdmin: boolean;
+  initialTab?: WorkspaceTab;
+  onNavigateHome: () => void;
+  onNavigateAdmin: () => void;
+}
+
+const NAV_ITEMS: { id: WorkspaceTab; label: string; icon: typeof Send }[] = [
+  { id: 'post', label: 'Post', icon: Send },
+  { id: 'accounts', label: 'Accounts', icon: Link2 },
+  { id: 'analytics', label: 'Analytics', icon: BarChart3 },
+];
+
+export function WorkspaceShell({
+  user,
+  isAdmin,
+  initialTab = 'post',
+  onNavigateHome,
+  onNavigateAdmin,
+}: WorkspaceShellProps) {
+  const [tab, setTab] = useState<WorkspaceTab>(initialTab);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [toast, setToast] = useState('');
+
+  const [accounts, setAccounts] = useState<FbAccount[]>([]);
+  const [pages, setPages] = useState<FbPage[]>([]);
+
+  const showToast = (msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => {
+      setToast((curr) => (curr === msg ? '' : curr));
+    }, 3400);
+  };
+
+  const loadWorkspace = useCallback(
+    async (isRefresh = false, toastMsg?: string) => {
+      if (isRefresh) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
+      setLoadError('');
+      try {
+        const data = await fetchWorkspaceData(user.uid);
+        setAccounts(data.accounts);
+        setPages(data.pages);
+        if (toastMsg) showToast(toastMsg);
+      } catch {
+        setLoadError('Unable to load workspace data. Please try refreshing.');
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [user.uid]
+  );
+
+  useEffect(() => {
+    void loadWorkspace(false);
+  }, [loadWorkspace]);
+
+  const handleSignOut = async () => {
+    await signOut(auth);
+    onNavigateHome();
+  };
+
+  const activeLabel = NAV_ITEMS.find((i) => i.id === tab)?.label ?? 'Post';
+
+  return (
+    <div className="min-h-screen flex bg-[#F7F9FC] text-[#0B1220]">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:flex w-[248px] shrink-0 flex-col border-r border-[#E2E8F0] bg-white">
+        <div className="h-16 px-6 flex items-center border-b border-[#E2E8F0]">
+          <button
+            type="button"
+            onClick={onNavigateHome}
+            className="inline-flex flex-col items-start text-left"
+          >
+            <span className="font-display text-xl font-bold tracking-tight leading-none text-[#0B1220]">
+              F10
+            </span>
+            <span className="mt-1 text-[10px] font-medium text-[#526075] leading-none">
+              by Artic Lab
+            </span>
+          </button>
+        </div>
+
+        <nav
+          aria-label="Workspace navigation"
+          className="flex-1 px-3 py-5 flex flex-col gap-1"
+        >
+          {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+            const active = id === tab;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setTab(id)}
+                aria-current={active ? 'page' : undefined}
+                className={`w-full min-h-[40px] px-3 rounded-lg flex items-center gap-3 text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  active
+                    ? 'bg-[#EEF3F8] text-[#0B1220]'
+                    : 'text-[#526075] hover:bg-[#F7F9FC] hover:text-[#0B1220]'
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>{label}</span>
+              </button>
+            );
+          })}
+
+          {isAdmin && (
+            <div className="mt-4 pt-4 border-t border-[#E2E8F0]">
+              <button
+                type="button"
+                onClick={onNavigateAdmin}
+                className="w-full min-h-[40px] px-3 rounded-lg flex items-center gap-3 text-sm font-medium text-[#526075] hover:bg-[#F7F9FC] hover:text-[#0B1220] transition-colors whitespace-nowrap shrink-0"
+              >
+                <Shield className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>Admin Panel</span>
+              </button>
+            </div>
+          )}
+        </nav>
+
+        <div className="p-4 border-t border-[#E2E8F0]">
+          <p className="text-xs font-medium text-[#0B1220] truncate">
+            {user.email}
+          </p>
+          <p className="text-[11px] text-[#64748B] mt-0.5">
+            {isAdmin ? 'Administrator' : 'Member'}
+          </p>
+          <button
+            type="button"
+            onClick={() => void handleSignOut()}
+            className="mt-3 w-full min-h-[38px] px-3 rounded-lg border border-[#E2E8F0] text-xs font-medium text-[#526075] hover:text-[#0B1220] hover:bg-[#F7F9FC] inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0"
+          >
+            <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Sign out</span>
+          </button>
+        </div>
+      </aside>
+
+      {/* Mobile Drawer */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <button
+            type="button"
+            aria-label="Close navigation menu"
+            onClick={() => setMobileMenuOpen(false)}
+            className="fixed inset-0 bg-[#0B1220]/30 backdrop-blur-[1px]"
+          />
+          <aside className="relative z-10 w-[260px] max-w-[80vw] bg-white border-r border-[#E2E8F0] flex flex-col">
+            <div className="h-16 px-5 flex items-center justify-between border-b border-[#E2E8F0]">
+              <div className="flex flex-col">
+                <span className="font-display text-xl font-bold leading-none">
+                  F10
+                </span>
+                <span className="mt-1 text-[10px] text-[#526075] leading-none">
+                  by Artic Lab
+                </span>
+              </div>
+              <button
+                type="button"
+                aria-label="Close menu"
+                onClick={() => setMobileMenuOpen(false)}
+                className="w-10 h-10 inline-flex items-center justify-center rounded-lg text-[#526075] hover:bg-[#EEF3F8]"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <nav className="flex-1 p-3 flex flex-col gap-1">
+              {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+                const active = id === tab;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => {
+                      setTab(id);
+                      setMobileMenuOpen(false);
+                    }}
+                    className={`w-full min-h-[44px] px-3 rounded-lg flex items-center gap-3 text-sm font-medium ${
+                      active
+                        ? 'bg-[#EEF3F8] text-[#0B1220]'
+                        : 'text-[#526075] hover:bg-[#F7F9FC]'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4" aria-hidden="true" />
+                    <span>{label}</span>
+                  </button>
+                );
+              })}
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    onNavigateAdmin();
+                  }}
+                  className="mt-3 pt-3 border-t border-[#E2E8F0] w-full min-h-[44px] px-3 rounded-lg flex items-center gap-3 text-sm font-medium text-[#526075]"
+                >
+                  <Shield className="w-4 h-4" aria-hidden="true" />
+                  <span>Admin Panel</span>
+                </button>
+              )}
+            </nav>
+            <div className="p-4 border-t border-[#E2E8F0]">
+              <p className="text-xs font-medium text-[#0B1220] truncate">
+                {user.email}
+              </p>
+              <button
+                type="button"
+                onClick={() => void handleSignOut()}
+                className="mt-3 w-full min-h-[40px] px-3 rounded-lg border border-[#E2E8F0] text-xs font-medium text-[#526075] inline-flex items-center justify-center gap-2"
+              >
+                <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Sign out</span>
+              </button>
+            </div>
+          </aside>
+        </div>
+      )}
+
+      {/* Main Content */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        <header className="h-16 px-5 lg:px-8 border-b border-[#E2E8F0] bg-white flex items-center justify-between gap-4 sticky top-0 z-20">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              aria-label="Open menu"
+              onClick={() => setMobileMenuOpen(true)}
+              className="lg:hidden w-10 h-10 inline-flex items-center justify-center rounded-lg text-[#0B1220] hover:bg-[#EEF3F8] shrink-0"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <nav
+              aria-label="Breadcrumb"
+              className="flex items-center gap-2 text-sm min-w-0 truncate"
+            >
+              <button
+                type="button"
+                onClick={onNavigateHome}
+                className="text-[#64748B] hover:text-[#0B1220] whitespace-nowrap shrink-0"
+              >
+                F10
+              </button>
+              <span className="text-[#CBD5E1]" aria-hidden="true">/</span>
+              <span className="text-[#64748B] whitespace-nowrap shrink-0">
+                Workspace
+              </span>
+              <span className="text-[#CBD5E1]" aria-hidden="true">/</span>
+              <span className="font-semibold text-[#0B1220] truncate">
+                {activeLabel}
+              </span>
+            </nav>
+          </div>
+
+          <button
+            type="button"
+            disabled={refreshing}
+            onClick={() => void loadWorkspace(true)}
+            className="min-h-[38px] px-3 rounded-lg border border-[#E2E8F0] bg-white hover:bg-[#F7F9FC] text-xs font-medium text-[#526075] hover:text-[#0B1220] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+          >
+            <RefreshCw
+              className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`}
+              aria-hidden="true"
+            />
+            <span className="hidden sm:inline">Refresh</span>
+          </button>
+        </header>
+
+        <main className="flex-1 p-5 lg:p-8 max-w-[1200px] w-full mx-auto">
+          {toast && (
+            <div
+              role="status"
+              className="mb-6 rounded-lg border border-[#DCE3EC] bg-white px-4 py-3 text-sm text-[#0B1220] flex items-center justify-between gap-3"
+            >
+              <span className="flex items-center gap-2">
+                <Check className="w-4 h-4 text-[#16A34A] shrink-0" aria-hidden="true" />
+                {toast}
+              </span>
+              <button
+                type="button"
+                aria-label="Dismiss message"
+                onClick={() => setToast('')}
+                className="text-[#64748B] hover:text-[#0B1220]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {loadError && (
+            <div
+              role="alert"
+              className="mb-6 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-sm text-[#B91C1C]"
+            >
+              {loadError}
+            </div>
+          )}
+
+          {loading ? (
+            <div className="space-y-6">
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                {Array.from({ length: 4 }).map((_, i) => (
+                  <div
+                    key={i}
+                    className="h-24 rounded-xl border border-[#E2E8F0] bg-white animate-pulse"
+                  />
+                ))}
+              </div>
+              <div className="h-64 rounded-xl border border-[#E2E8F0] bg-white animate-pulse" />
+            </div>
+          ) : tab === 'post' ? (
+            <PostSection
+              userId={user.uid}
+              accounts={accounts}
+              pages={pages}
+              onOpenAccounts={() => setTab('accounts')}
+              onNotify={(msg) => showToast(msg)}
+            />
+          ) : tab === 'accounts' ? (
+            <AccountsSection
+              userId={user.uid}
+              accounts={accounts}
+              pages={pages}
+              onReload={(msg) => loadWorkspace(true, msg)}
+            />
+          ) : (
+            <AnalyticsSection
+              userId={user.uid}
+              accounts={accounts}
+              pages={pages}
+              onOpenAccounts={() => setTab('accounts')}
+              onReload={(msg) => loadWorkspace(true, msg)}
+            />
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}

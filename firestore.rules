@@ -1,0 +1,314 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEmailHash(hash) {
+      return hash is string && hash.size() == 64 && hash.matches('^[a-f0-9]{64}$');
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        || (
+          request.auth.token.email == 'admin@artic.lab'
+          && request.auth.token.email_verified == true
+        )
+      );
+    }
+
+    function isValidLoginLookup(data) {
+      return data.keys().hasAll(['active'])
+        && data.keys().hasOnly(['active'])
+        && data.active is bool;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'status', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.role is string && data.role in ['member', 'admin']
+        && data.status is string && data.status in ['active', 'suspended']
+        && (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 && data.createdBy.matches('^[a-zA-Z0-9_\\-]+$')))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSiteStats(data) {
+      return data.keys().hasAll(['totalVisits', 'loginChecks', 'successfulLogins', 'updatedAt'])
+        && data.keys().hasOnly(['totalVisits', 'loginChecks', 'successfulLogins', 'updatedAt'])
+        && data.totalVisits is int && data.totalVisits >= 0
+        && data.loginChecks is int && data.loginChecks >= 0
+        && data.successfulLogins is int && data.successfulLogins >= 0
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSingleIncrement() {
+      return incoming().updatedAt == request.time && (
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly(['totalVisits', 'updatedAt'])
+          && incoming().totalVisits == existing().totalVisits + 1
+        ) || (
+          incoming().diff(existing()).affectedKeys().hasOnly(['loginChecks', 'updatedAt'])
+          && incoming().loginChecks == existing().loginChecks + 1
+        ) || (
+          incoming().diff(existing()).affectedKeys().hasOnly(['successfulLogins', 'updatedAt'])
+          && incoming().successfulLogins == existing().successfulLogins + 1
+        )
+      );
+    }
+
+    function isValidAdminEvent(data) {
+      return data.keys().hasAll(['type', 'actorUid', 'actorEmail', 'targetUid', 'targetEmail', 'summary', 'createdAt'])
+        && data.keys().hasOnly(['type', 'actorUid', 'actorEmail', 'targetUid', 'targetEmail', 'summary', 'createdAt'])
+        && data.type is string && data.type in ['account_created', 'account_suspended', 'account_activated', 'role_updated']
+        && data.actorUid is string && data.actorUid.size() >= 1 && data.actorUid.size() <= 128 && data.actorUid == request.auth.uid
+        && data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 254
+        && data.targetUid is string && data.targetUid.size() >= 1 && data.targetUid.size() <= 128
+        && data.targetEmail is string && data.targetEmail.size() >= 3 && data.targetEmail.size() <= 254
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 240
+        && data.createdAt is timestamp;
+    }
+
+    function isValidFbAccount(data, userId, accountId) {
+      return data.keys().hasAll(['id', 'ownerId', 'name', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'name', 'fbUserId', 'contact', 'tokenHint', 'connectionType', 'status', 'lastCheckedAt', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == accountId && isValidId(data.id)
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && (!('fbUserId' in data) || (data.fbUserId is string && data.fbUserId.size() <= 120))
+        && (!('contact' in data) || (data.contact is string && data.contact.size() <= 200))
+        && (!('tokenHint' in data) || (data.tokenHint is string && data.tokenHint.size() <= 16))
+        && (!('connectionType' in data) || (data.connectionType is string && data.connectionType in ['token', 'manual']))
+        && data.status is string && data.status in ['connected', 'token_expiring', 'disconnected']
+        && (!('lastCheckedAt' in data) || data.lastCheckedAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFbPage(data, userId, pageId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'accountId', 'name', 'category', 'status',
+          'followers', 'reach30d', 'views30d', 'engagementRate', 'reelsCount',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'accountId', 'name', 'handle', 'fbPageId', 'category', 'status',
+          'followers', 'reach30d', 'views30d', 'engagementRate', 'reelsCount',
+          'lastSyncedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id == pageId && isValidId(data.id)
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
+        && data.accountId is string && isValidId(data.accountId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && (!('handle' in data) || (data.handle is string && data.handle.size() <= 120))
+        && (!('fbPageId' in data) || (data.fbPageId is string && data.fbPageId.size() <= 120))
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 60
+        && data.status is string && data.status in ['active', 'paused', 'restricted']
+        && data.followers is number && data.followers >= 0 && data.followers <= 1000000000
+        && data.reach30d is number && data.reach30d >= 0 && data.reach30d <= 10000000000
+        && data.views30d is number && data.views30d >= 0 && data.views30d <= 10000000000
+        && data.engagementRate is number && data.engagementRate >= 0 && data.engagementRate <= 100
+        && data.reelsCount is number && data.reelsCount >= 0 && data.reelsCount <= 1000000
+        && (!('lastSyncedAt' in data) || data.lastSyncedAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReelPost(data, userId, postId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'accountId', 'pageDocId', 'fbPageId', 'pageName',
+          'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'accountId', 'pageDocId', 'fbPageId', 'pageName',
+          'videoId', 'caption', 'fileName', 'permalinkUrl', 'status', 'errorMessage',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id == postId && isValidId(data.id)
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
+        && data.accountId is string && isValidId(data.accountId)
+        && data.pageDocId is string && isValidId(data.pageDocId)
+        && data.fbPageId is string && data.fbPageId.size() >= 1 && data.fbPageId.size() <= 120
+        && data.pageName is string && data.pageName.size() >= 1 && data.pageName.size() <= 120
+        && (!('videoId' in data) || (data.videoId is string && data.videoId.size() <= 120))
+        && (!('caption' in data) || (data.caption is string && data.caption.size() <= 2200))
+        && (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 200))
+        && (!('permalinkUrl' in data) || (data.permalinkUrl is string && data.permalinkUrl.size() <= 500 && data.permalinkUrl.matches('^https://.*')))
+        && data.status is string && data.status in ['published', 'draft', 'failed']
+        && (!('errorMessage' in data) || (data.errorMessage is string && data.errorMessage.size() <= 400))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Zero-PII single-document email existence lookup (keyed by SHA-256 hex digest).
+    match /loginLookup/{emailHash} {
+      allow get: if isValidEmailHash(emailHash);
+      allow list: if false;
+      allow create: if isAdmin() && isValidEmailHash(emailHash) && isValidLoginLookup(incoming());
+      allow update: if isAdmin()
+        && isValidEmailHash(emailHash)
+        && isValidLoginLookup(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['active']);
+      allow delete: if isAdmin() && isValidEmailHash(emailHash);
+    }
+
+    // Admin marker collection (managed strictly via Firebase Console / Admin tooling)
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && request.auth.uid == adminId;
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    // Private authenticated user profiles
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == existing().createdAt
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'status', 'updatedAt']))
+          || (
+            request.auth.uid == userId
+            && incoming().role == existing().role
+            && incoming().status == existing().status
+            && incoming().email == existing().email
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(userId);
+
+      // Linked Facebook accounts owned by this user
+      match /fbAccounts/{accountId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(accountId) && request.auth.uid == userId;
+        allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId && resource.data.ownerId == request.auth.uid;
+        allow create: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(accountId)
+          && request.auth.uid == userId
+          && isValidFbAccount(incoming(), userId, accountId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(accountId)
+          && request.auth.uid == userId
+          && isValidFbAccount(incoming(), userId, accountId)
+          && incoming().createdAt == existing().createdAt
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'fbUserId', 'contact', 'tokenHint', 'connectionType', 'status', 'lastCheckedAt', 'updatedAt'
+          ]);
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(accountId) && request.auth.uid == userId;
+      }
+
+      // Facebook Pages attached to a linked account owned by this user
+      match /fbPages/{pageId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(pageId) && request.auth.uid == userId;
+        allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId && resource.data.ownerId == request.auth.uid;
+        allow create: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(pageId)
+          && request.auth.uid == userId
+          && isValidFbPage(incoming(), userId, pageId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId)/fbAccounts/$(incoming().accountId));
+        allow update: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(pageId)
+          && request.auth.uid == userId
+          && isValidFbPage(incoming(), userId, pageId)
+          && incoming().createdAt == existing().createdAt
+          && incoming().ownerId == existing().ownerId
+          && incoming().accountId == existing().accountId
+          && incoming().id == existing().id
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'handle', 'fbPageId', 'category', 'status',
+            'followers', 'reach30d', 'views30d', 'engagementRate', 'reelsCount',
+            'lastSyncedAt', 'updatedAt'
+          ]);
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(pageId) && request.auth.uid == userId;
+      }
+
+      // Reel upload test history owned by this user
+      match /reelPosts/{postId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(postId) && request.auth.uid == userId;
+        allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId && resource.data.ownerId == request.auth.uid;
+        allow create: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(postId)
+          && request.auth.uid == userId
+          && isValidReelPost(incoming(), userId, postId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if false;
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(postId) && request.auth.uid == userId;
+      }
+    }
+
+    // Aggregate site statistics
+    match /siteStats/{statId} {
+      allow get: if isAdmin() && statId == 'global';
+      allow list: if false;
+      allow create: if statId == 'global'
+        && isValidSiteStats(incoming())
+        && incoming().updatedAt == request.time
+        && (
+          (incoming().totalVisits == 1 && incoming().loginChecks == 0 && incoming().successfulLogins == 0)
+          || (incoming().totalVisits == 0 && incoming().loginChecks == 1 && incoming().successfulLogins == 0)
+          || (incoming().totalVisits == 0 && incoming().loginChecks == 0 && incoming().successfulLogins == 1)
+          || (isAdmin() && incoming().totalVisits == 0 && incoming().loginChecks == 0 && incoming().successfulLogins == 0)
+        );
+      allow update: if statId == 'global'
+        && isValidSiteStats(incoming())
+        && isValidSingleIncrement();
+      allow delete: if false;
+    }
+
+    // Immutable admin activity log
+    match /adminEvents/{eventId} {
+      allow get: if isAdmin() && isValidId(eventId);
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(eventId)
+        && isValidAdminEvent(incoming())
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}

@@ -1,0 +1,219 @@
+{
+  "entities": {
+    "LoginLookup": {
+      "title": "LoginLookup",
+      "description": "Zero-PII email existence lookup record keyed by lowercase trimmed email SHA-256 hex digest.",
+      "type": "object",
+      "properties": {
+        "active": {
+          "type": "boolean",
+          "description": "Whether this hashed email is authorized to proceed to the password login step."
+        }
+      },
+      "required": ["active"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private workspace profile document for an authorized F10 user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "role": {
+          "type": "string",
+          "enum": ["member", "admin"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "suspended"]
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "status", "createdAt", "updatedAt"]
+    },
+    "AdminMarker": {
+      "title": "AdminMarker",
+      "description": "Server-managed marker document granting administrative privileges to a UID.",
+      "type": "object",
+      "properties": {
+        "granted": { "type": "boolean" }
+      },
+      "required": ["granted"]
+    },
+    "SiteStats": {
+      "title": "SiteStats",
+      "description": "Aggregate website visit and login counters for the F10 admin dashboard.",
+      "type": "object",
+      "properties": {
+        "totalVisits": { "type": "number" },
+        "loginChecks": { "type": "number" },
+        "successfulLogins": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["totalVisits", "loginChecks", "successfulLogins", "updatedAt"]
+    },
+    "AdminEvent": {
+      "title": "AdminEvent",
+      "description": "Immutable administrative audit log event.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["account_created", "account_suspended", "account_activated", "role_updated"]
+        },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorEmail": { "type": "string", "format": "email", "minLength": 3, "maxLength": 254 },
+        "targetUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetEmail": { "type": "string", "format": "email", "minLength": 3, "maxLength": 254 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["type", "actorUid", "actorEmail", "targetUid", "targetEmail", "summary", "createdAt"]
+    },
+    "FacebookAccount": {
+      "title": "FacebookAccount",
+      "description": "Linked Facebook account record owned by an F10 user.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "fbUserId": { "type": "string", "maxLength": 120 },
+        "contact": { "type": "string", "maxLength": 200 },
+        "tokenHint": { "type": "string", "maxLength": 16 },
+        "connectionType": { "type": "string", "enum": ["token", "manual"] },
+        "status": { "type": "string", "enum": ["connected", "token_expiring", "disconnected"] },
+        "lastCheckedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "name", "status", "createdAt", "updatedAt"]
+    },
+    "FacebookPage": {
+      "title": "FacebookPage",
+      "description": "Facebook Page associated with a linked Facebook account and its latest stats.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "accountId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "handle": { "type": "string", "maxLength": 120 },
+        "fbPageId": { "type": "string", "maxLength": 120 },
+        "category": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "status": { "type": "string", "enum": ["active", "paused", "restricted"] },
+        "followers": { "type": "number" },
+        "reach30d": { "type": "number" },
+        "views30d": { "type": "number" },
+        "engagementRate": { "type": "number" },
+        "reelsCount": { "type": "number" },
+        "lastSyncedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "accountId",
+        "name",
+        "category",
+        "status",
+        "followers",
+        "reach30d",
+        "views30d",
+        "engagementRate",
+        "reelsCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ReelPost": {
+      "title": "ReelPost",
+      "description": "Metadata record of a Reel upload attempt (published, draft, or failed) owned by an F10 user.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "accountId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "pageDocId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fbPageId": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "pageName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "videoId": { "type": "string", "maxLength": 120 },
+        "caption": { "type": "string", "maxLength": 2200 },
+        "fileName": { "type": "string", "maxLength": 200 },
+        "permalinkUrl": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["published", "draft", "failed"] },
+        "errorMessage": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "accountId",
+        "pageDocId",
+        "fbPageId",
+        "pageName",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/loginLookup/{emailHash}": {
+      "schema": { "$ref": "#/entities/LoginLookup" },
+      "description": "Single-document lookup collection keyed by SHA-256 hex digest of normalized email for pre-password verification."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private authenticated user profiles."
+    },
+    "/users/{userId}/fbAccounts/{accountId}": {
+      "schema": { "$ref": "#/entities/FacebookAccount" },
+      "description": "Linked Facebook accounts scoped strictly to the owning user."
+    },
+    "/users/{userId}/fbPages/{pageId}": {
+      "schema": { "$ref": "#/entities/FacebookPage" },
+      "description": "Facebook Pages under linked accounts with status and analytics metrics."
+    },
+    "/users/{userId}/reelPosts/{postId}": {
+      "schema": { "$ref": "#/entities/ReelPost" },
+      "description": "History of Reel upload attempts scoped strictly to the owning user."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminMarker" },
+      "description": "Trusted administrator role marker documents."
+    },
+    "/siteStats/{statId}": {
+      "schema": { "$ref": "#/entities/SiteStats" },
+      "description": "Aggregate website analytics counters."
+    },
+    "/adminEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/AdminEvent" },
+      "description": "Immutable admin audit log records."
+    }
+  }
+}
