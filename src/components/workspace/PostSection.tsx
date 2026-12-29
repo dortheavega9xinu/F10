@@ -23,18 +23,19 @@ import {
 } from 'lucide-react';
 import { CustomSelect, type SelectDotTone } from '../ui/CustomSelect';
 import {
-  cancelMetaReelUpload,
+  deleteR2Object,
   deleteReelPost,
+  fetchR2Status,
   fetchReelPosts,
   MetaTokenError,
-  publishMetaReel,
+  publishReelFromR2Url,
   recordReelPost,
   saveSealedToken,
-  startMetaReelUpload,
   updateFbAccountStatus,
-  uploadMetaReelBinary,
+  uploadVideoToR2,
   type FbAccount,
   type FbPage,
+  type R2StatusInfo,
   type ReelPost,
   type ReelPostStatus,
 } from '../../workspaceApi';
@@ -53,7 +54,7 @@ interface PostSectionProps {
 type UploadStage = 'idle' | 'starting' | 'uploading' | 'publishing';
 type PublishMode = 'PUBLISHED' | 'DRAFT';
 
-const MAX_FILE_BYTES = 100 * 1024 * 1024; // 100 MB test limit
+const MAX_FILE_BYTES = 1024 * 1024 * 1024; // 1 GB direct Cloudflare R2 limit
 const NUMERIC_ID_RE = /^\d{5,32}$/;
 
 function formatFileSize(bytes: number): string {
@@ -140,6 +141,12 @@ export function PostSection({
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
 
   const [stage, setStage] = useState<UploadStage>('idle');
+  const [uploadProgress, setUploadProgress] = useState<{
+    loaded: number;
+    total: number;
+    percent: number;
+  } | null>(null);
+  const [r2Status, setR2Status] = useState<R2StatusInfo | null>(null);
   const [formError, setFormError] = useState('');
   const [lastResult, setLastResult] = useState<{
     videoId: string;
@@ -201,8 +208,14 @@ export function PostSection({
     const loadInitial = async () => {
       setHistoryLoading(true);
       try {
-        const rows = await fetchReelPosts(userId);
-        if (active) setHistory(rows);
+        const [rows, status] = await Promise.all([
+          fetchReelPosts(userId),
+          fetchR2Status(),
+        ]);
+        if (active) {
+          setHistory(rows);
+          setR2Status(status);
+        }
       } catch {
         // Keep history empty if fetch fails; user can still test upload
       } finally {
@@ -234,7 +247,7 @@ export function PostSection({
       return;
     }
     if (file.size > MAX_FILE_BYTES) {
-      setFormError('File exceeds the 100 MB test limit. Pick a shorter MP4 clip.');
+      setFormError('File exceeds the 1 GB Cloudflare R2 limit. Pick a smaller MP4 or MOV file.');
       e.target.value = '';
       return;
     }
@@ -285,31 +298,55 @@ export function PostSection({
       return;
     }
 
-    let activeSessionId: string | null = null;
+    if (r2Status && !r2Status.configured) {
+      setFormError(
+        `Cloudflare R2 is not configured yet. Missing environment variables: ${r2Status.missing.join(', ')}.`
+      );
+      return;
+    }
+
+    let uploadedObjectKey: string | null = null;
     let currentVideoId: string | undefined;
-    let currentStep: UploadStage = 'starting';
+    let currentStep: UploadStage = 'uploading';
 
     try {
-      // Step 1: Initialize upload session (reuses stored/cached token automatically)
-      currentStep = 'starting';
-      setStage('starting');
-      const startData = await startMetaReelUpload({
+      // Step 1 & 2: Presign + direct browser-to-Cloudflare R2 upload (0 bytes through Vercel/Node)
+      currentStep = 'uploading';
+      setStage('uploading');
+      setUploadProgress({
+        loaded: 0,
+        total: selectedFile.size,
+        percent: 0,
+      });
+      const r2Result = await uploadVideoToR2({
+        file: selectedFile,
+        onProgress: (progress) => setUploadProgress(progress),
+      });
+      uploadedObjectKey = r2Result.objectKey;
+
+      // Step 3: Instruct Meta to pull video straight from R2 via file_url & publish
+      currentStep = 'publishing';
+      setStage('publishing');
+      const publishData = await publishReelFromR2Url({
         pageId: targetPage.fbPageId,
         fbUserId: parentFbUserId,
         sealedToken: cleanToken ? undefined : storedSealed,
         ...(cleanToken ? { accessToken: cleanToken } : {}),
+        objectKey: uploadedObjectKey,
+        description: caption,
+        videoState: publishMode,
       });
-      activeSessionId = startData.sessionId;
-      currentVideoId = startData.videoId;
+      currentVideoId = publishData.videoId;
+      uploadedObjectKey = null;
 
       // Persist newly supplied valid token (server-sealed ciphertext only)
-      if (cleanToken && startData.sealedToken && parentAccount && parentFbUserId) {
+      if (cleanToken && publishData.sealedToken && parentAccount && parentFbUserId) {
         await saveSealedToken({
           userId,
           accountId: parentAccount.id,
           fbUserId: parentFbUserId,
-          sealedToken: startData.sealedToken,
-          tokenHint: startData.tokenHint ?? undefined,
+          sealedToken: publishData.sealedToken,
+          tokenHint: publishData.tokenHint ?? undefined,
         });
         await updateFbAccountStatus(userId, parentAccount.id, 'connected');
         setAccessToken('');
@@ -319,24 +356,6 @@ export function PostSection({
         setAccessToken('');
         setOverrideToken(false);
       }
-
-      // Step 2: Upload video bytes to rupload.facebook.com via backend
-      currentStep = 'uploading';
-      setStage('uploading');
-      await uploadMetaReelBinary({
-        sessionId: activeSessionId,
-        file: selectedFile,
-      });
-
-      // Step 3: Finish upload & publish (or save as draft)
-      currentStep = 'publishing';
-      setStage('publishing');
-      const publishData = await publishMetaReel({
-        sessionId: activeSessionId,
-        description: caption,
-        videoState: publishMode,
-      });
-      activeSessionId = null;
 
       await recordReelPost(userId, {
         accountId: targetPage.accountId,
@@ -361,12 +380,12 @@ export function PostSection({
       await refreshHistoryQuietly();
       onNotify(
         publishMode === 'DRAFT'
-          ? `Test Reel saved as draft on ${targetPage.name}.`
-          : `Test Reel published to ${targetPage.name}.`
+          ? `Reel saved as draft on ${targetPage.name}.`
+          : `Reel published to ${targetPage.name}.`
       );
     } catch (err) {
-      if (activeSessionId) {
-        void cancelMetaReelUpload(activeSessionId);
+      if (uploadedObjectKey) {
+        void deleteR2Object(uploadedObjectKey);
       }
       const isTokenIssue = err instanceof MetaTokenError && err.tokenIssue;
       if (isTokenIssue) {
@@ -383,11 +402,9 @@ export function PostSection({
       const message =
         err instanceof Error ? err.message : 'Reel upload failed. Please try again.';
       const stepLabel =
-        currentStep === 'starting'
-          ? 'Start session failed'
-          : currentStep === 'uploading'
-          ? 'Video upload failed'
-          : 'Publish failed';
+        currentStep === 'uploading'
+          ? 'Cloudflare R2 upload failed'
+          : 'Facebook publish failed';
       setFormError(`${stepLabel}: ${message}`);
 
       try {
@@ -408,6 +425,7 @@ export function PostSection({
       }
     } finally {
       setStage('idle');
+      setUploadProgress(null);
     }
   };
 
@@ -631,7 +649,7 @@ export function PostSection({
                       Click to choose a test video
                     </span>
                     <span className="text-[11px] text-[#64748B]">
-                      MP4 or MOV · max 100 MB · 3–90s vertical recommended
+                      MP4 or MOV · direct Cloudflare R2 upload up to 1 GB
                     </span>
                     <input
                       ref={fileInputRef}
@@ -768,40 +786,71 @@ export function PostSection({
                 </button>
               </div>
 
-              {/* 3-step live progress indicator */}
+              {/* Cloudflare R2 setup reminder (only shown when env vars are missing) */}
+              {r2Status && !r2Status.configured && (
+                <div className="rounded-lg border border-[#F59E0B]/35 bg-[#FFFBEB] px-3.5 py-2.5 text-xs text-[#92400E] leading-relaxed">
+                  <span className="font-semibold">Cloudflare R2 not configured yet.</span>{' '}
+                  Add <span className="font-mono">{r2Status.missing.join(', ')}</span> in your server / Vercel environment variables to enable direct video uploads.
+                </div>
+              )}
+
+              {/* Live Cloudflare R2 -> Meta progress indicator */}
               {isBusy && (
-                <div className="pt-3 border-t border-[#E2E8F0] grid grid-cols-3 gap-2 text-[11px]">
-                  {[
-                    { id: 'starting', label: '1. Start session' },
-                    { id: 'uploading', label: '2. Upload video' },
-                    { id: 'publishing', label: '3. Finish Reel' },
-                  ].map((step, index) => {
-                    const order = ['starting', 'uploading', 'publishing'];
-                    const activeIdx = order.indexOf(stage);
-                    const done = index < activeIdx;
-                    const current = index === activeIdx;
-                    return (
-                      <div
-                        key={step.id}
-                        className={`flex items-center gap-1.5 font-medium ${
-                          done
-                            ? 'text-[#15803D]'
-                            : current
-                            ? 'text-[#1D4ED8]'
-                            : 'text-[#94A3B8]'
-                        }`}
-                      >
-                        {done ? (
-                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                        ) : current ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
-                        ) : (
-                          <span className="w-3.5 h-3.5 rounded-full border border-current shrink-0" />
-                        )}
-                        <span className="truncate">{step.label}</span>
+                <div className="pt-3 border-t border-[#E2E8F0] space-y-2.5">
+                  <div className="grid grid-cols-2 gap-2 text-[11px]">
+                    {[
+                      {
+                        id: 'uploading',
+                        label:
+                          stage === 'uploading' && uploadProgress
+                            ? `1. Upload to R2 (${uploadProgress.percent}%)`
+                            : '1. Upload to R2',
+                      },
+                      { id: 'publishing', label: '2. Send to Facebook & publish' },
+                    ].map((step, index) => {
+                      const order = ['uploading', 'publishing'];
+                      const activeIdx = order.indexOf(stage);
+                      const done = index < activeIdx;
+                      const current = index === activeIdx;
+                      return (
+                        <div
+                          key={step.id}
+                          className={`flex items-center gap-1.5 font-medium ${
+                            done
+                              ? 'text-[#15803D]'
+                              : current
+                              ? 'text-[#1D4ED8]'
+                              : 'text-[#94A3B8]'
+                          }`}
+                        >
+                          {done ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          ) : current ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
+                          ) : (
+                            <span className="w-3.5 h-3.5 rounded-full border border-current shrink-0" />
+                          )}
+                          <span className="truncate">{step.label}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  {stage === 'uploading' && uploadProgress && (
+                    <div className="space-y-1">
+                      <div className="h-1.5 w-full rounded-full bg-[#E2E8F0] overflow-hidden">
+                        <div
+                          className="h-full bg-[#1D4ED8] transition-all duration-150"
+                          style={{ width: `${Math.max(2, uploadProgress.percent)}%` }}
+                        />
                       </div>
-                    );
-                  })}
+                      <div className="flex items-center justify-between text-[11px] font-mono text-[#64748B]">
+                        <span>
+                          {formatFileSize(uploadProgress.loaded)} / {formatFileSize(uploadProgress.total)}
+                        </span>
+                        <span>Direct to Cloudflare R2</span>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 

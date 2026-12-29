@@ -107,6 +107,282 @@ function sanitizeIdFragment(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
 }
 
+const META_GRAPH_BASE = 'https://graph.facebook.com/v21.0';
+const META_FETCH_TIMEOUT_MS = 10_000;
+const META_MAX_PAGES = 200;
+const META_MAX_INSIGHTS_CONCURRENCY = 20;
+
+interface MetaGraphErrorBody {
+  error?: {
+    message?: string;
+    code?: number;
+  };
+}
+
+interface MetaGraphPageItem {
+  id?: string;
+  name?: string;
+  category?: string;
+  username?: string;
+  fan_count?: number;
+  followers_count?: number;
+  is_published?: boolean;
+  access_token?: string;
+}
+
+function isMissingApiRoute(status: number, payload: unknown): boolean {
+  if (status !== 404) return false;
+  return !(typeof payload === 'object' && payload !== null && 'error' in payload);
+}
+
+function isMetaTokenErrorCode(code?: number): boolean {
+  return code === 190 || code === 10 || code === 200;
+}
+
+function formatMetaGraphError(payload: MetaGraphErrorBody | null, status: number): string {
+  const err = payload?.error;
+  if (err?.code === 190) {
+    return 'This Facebook access token is invalid or has expired. Generate a fresh token and try again.';
+  }
+  if (err?.code === 10 || err?.code === 200) {
+    return 'This token is missing required Facebook permissions (e.g. pages_show_list).';
+  }
+  if (err?.code === 4 || err?.code === 17 || err?.code === 32) {
+    return 'Meta API rate limit reached. Please wait a minute and try again.';
+  }
+  if (err?.message && typeof err.message === 'string') {
+    return err.message.slice(0, 220);
+  }
+  return `Facebook Graph API returned status ${status}.`;
+}
+
+function maskTokenHintClient(token: string): string {
+  return `••••${token.trim().slice(-4)}`;
+}
+
+async function fetchMetaGraphDirect<T>(
+  endpointPath: string,
+  bearerToken: string
+): Promise<{ ok: true; data: T } | { ok: false; status: number; code?: number; message: string }> {
+  try {
+    const res = await fetch(`${META_GRAPH_BASE}${endpointPath}`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${bearerToken}`,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(META_FETCH_TIMEOUT_MS),
+    });
+
+    let body: unknown = null;
+    try {
+      body = await res.json();
+    } catch {
+      body = null;
+    }
+
+    if (!res.ok) {
+      const errBody = body as MetaGraphErrorBody | null;
+      return {
+        ok: false,
+        status: res.status,
+        code: errBody?.error?.code,
+        message: formatMetaGraphError(errBody, res.status),
+      };
+    }
+
+    return { ok: true, data: body as T };
+  } catch (err) {
+    const isTimeout = err instanceof Error && err.name === 'TimeoutError';
+    return {
+      ok: false,
+      status: 504,
+      message: isTimeout
+        ? 'Timed out while contacting Facebook Graph API.'
+        : 'Network error while contacting Facebook Graph API.',
+    };
+  }
+}
+
+async function syncMetaDirectlyFromBrowser(accessToken: string): Promise<SyncMetaResult> {
+  const cleanToken = accessToken.trim();
+  if (cleanToken.length < 20 || cleanToken.length > 2048 || /\s/.test(cleanToken)) {
+    throw new MetaTokenError('Please paste a valid Facebook access token.', true, 400);
+  }
+
+  const meRes = await fetchMetaGraphDirect<{ id?: string; name?: string }>(
+    '/me?fields=id,name',
+    cleanToken
+  );
+
+  if (!meRes.ok || !meRes.data.id) {
+    const isTokenIssue = !meRes.ok ? isMetaTokenErrorCode(meRes.code) : true;
+    throw new MetaTokenError(
+      meRes.ok ? 'Unable to verify Facebook profile.' : meRes.message,
+      isTokenIssue,
+      !meRes.ok ? (isTokenIssue ? 401 : meRes.status) : 400
+    );
+  }
+
+  const fbUserId = String(meRes.data.id);
+  const fbUserName = String(meRes.data.name ?? 'Facebook Account');
+
+  const collectedPages: MetaGraphPageItem[] = [];
+  let afterCursor: string | null = null;
+  let pagesPermissionWarning = false;
+
+  type DirectAccountsResponse = {
+    data?: MetaGraphPageItem[];
+    paging?: { cursors?: { after?: string }; next?: string };
+  };
+
+  for (let pageLoop = 0; pageLoop < 4; pageLoop++) {
+    const cursorQuery: string = afterCursor ? `&after=${encodeURIComponent(afterCursor)}` : '';
+    const pagesRes:
+      | { ok: true; data: DirectAccountsResponse }
+      | { ok: false; status: number; code?: number; message: string } =
+      await fetchMetaGraphDirect<DirectAccountsResponse>(
+        `/me/accounts?fields=id,name,category,username,fan_count,followers_count,is_published,access_token&limit=100${cursorQuery}`,
+        cleanToken
+      );
+
+    if (!pagesRes.ok) {
+      if (pageLoop === 0) pagesPermissionWarning = true;
+      break;
+    }
+
+    const batch = Array.isArray(pagesRes.data.data) ? pagesRes.data.data : [];
+    for (const item of batch) {
+      if (item && item.id && item.name) {
+        collectedPages.push(item);
+      }
+    }
+
+    if (
+      collectedPages.length >= META_MAX_PAGES ||
+      !pagesRes.data.paging?.next ||
+      !pagesRes.data.paging?.cursors?.after
+    ) {
+      break;
+    }
+    afterCursor = pagesRes.data.paging.cursors.after;
+  }
+
+  const warnings: string[] = [
+    'Synced directly via Facebook Graph API because the server sync endpoint was unavailable (404). For encrypted token persistence and Reel uploads, use the refreshed dev preview.',
+  ];
+
+  if (pagesPermissionWarning) {
+    warnings.push(
+      'Could not list Pages. Make sure your token includes the pages_show_list permission.'
+    );
+  }
+
+  let missingInsightsCount = 0;
+  const pages: SyncedMetaPage[] = await Promise.all(
+    collectedPages.slice(0, META_MAX_PAGES).map(async (item, index) => {
+      const pageId = String(item.id);
+      const followers = Math.max(
+        0,
+        Math.round(
+          typeof item.followers_count === 'number'
+            ? item.followers_count
+            : typeof item.fan_count === 'number'
+            ? item.fan_count
+            : 0
+        )
+      );
+
+      let reach30d = 0;
+      let views30d = 0;
+      let reelsCount = 0;
+      let engagedUsers = 0;
+
+      if (item.access_token && index < META_MAX_INSIGHTS_CONCURRENCY) {
+        const insightsRes = await fetchMetaGraphDirect<{
+          data?: { name?: string; values?: { value?: number | Record<string, number> }[] }[];
+        }>(
+          `/${encodeURIComponent(pageId)}/insights?metric=page_impressions_unique,page_video_views,page_post_engagements&period=days_28`,
+          item.access_token
+        );
+        if (insightsRes.ok && Array.isArray(insightsRes.data.data)) {
+          for (const metric of insightsRes.data.data) {
+            const latestVal = metric.values?.[metric.values.length - 1]?.value;
+            const numeric =
+              typeof latestVal === 'number' && Number.isFinite(latestVal) ? latestVal : 0;
+            if (metric.name === 'page_impressions_unique') {
+              reach30d = Math.max(0, Math.round(numeric));
+            }
+            if (metric.name === 'page_video_views') {
+              views30d = Math.max(0, Math.round(numeric));
+            }
+            if (metric.name === 'page_post_engagements') {
+              engagedUsers = Math.max(0, Math.round(numeric));
+            }
+          }
+        } else {
+          missingInsightsCount += 1;
+        }
+
+        const reelsRes = await fetchMetaGraphDirect<{
+          summary?: { total_count?: number };
+          data?: unknown[];
+        }>(`/${encodeURIComponent(pageId)}/video_reels?limit=1&summary=true`, item.access_token);
+        if (reelsRes.ok) {
+          if (typeof reelsRes.data.summary?.total_count === 'number') {
+            reelsCount = Math.max(0, Math.round(reelsRes.data.summary.total_count));
+          } else if (Array.isArray(reelsRes.data.data)) {
+            reelsCount = reelsRes.data.data.length;
+          }
+        }
+      }
+
+      const engagementRate =
+        reach30d > 0 && engagedUsers > 0
+          ? Math.min(100, Number(((engagedUsers / reach30d) * 100).toFixed(2)))
+          : 0;
+
+      return {
+        fbPageId: pageId,
+        name: String(item.name).slice(0, 120),
+        handle: item.username ? `@${String(item.username).replace(/^@/, '')}` : '',
+        category: String(item.category ?? 'General').slice(0, 60),
+        status: item.is_published === false ? ('paused' as const) : ('active' as const),
+        followers,
+        reach30d,
+        views30d,
+        engagementRate,
+        reelsCount,
+      };
+    })
+  );
+
+  if (missingInsightsCount > 0) {
+    warnings.push(
+      'Some page insights could not be loaded. Add read_insights and pages_read_engagement permissions to your token for full reach and views.'
+    );
+  }
+
+  if (!pagesPermissionWarning && pages.length === 0) {
+    warnings.push(
+      'Token is valid, but Facebook returned 0 Pages for this account. Verify pages_show_list permission and Page selection.'
+    );
+  }
+
+  return {
+    account: {
+      fbUserId,
+      name: fbUserName,
+      tokenHint: maskTokenHintClient(cleanToken),
+      status: 'connected',
+    },
+    pages,
+    warnings,
+    sealedToken: null,
+    persistentEncryption: false,
+  };
+}
+
 export async function callMetaSyncApi(accessToken: string): Promise<SyncMetaResult> {
   const currentUser = auth.currentUser;
   if (!currentUser) {
@@ -131,10 +407,13 @@ export async function callMetaSyncApi(accessToken: string): Promise<SyncMetaResu
   }
 
   if (!res.ok) {
+    if (isMissingApiRoute(res.status, payload)) {
+      return syncMetaDirectlyFromBrowser(accessToken);
+    }
     const errMsg =
       typeof payload === 'object' && payload !== null && 'error' in payload
         ? String((payload as { error: unknown }).error)
-        : `Could not verify Facebook token (status ${res.status}).`;
+        : `Server sync endpoint returned an unexpected response (status ${res.status}).`;
     const isTokenIssue =
       typeof payload === 'object' && payload !== null && 'tokenIssue' in payload
         ? Boolean((payload as { tokenIssue: unknown }).tokenIssue)
@@ -287,10 +566,17 @@ export async function syncSavedMetaAccount(params: {
   }
 
   if (!res.ok) {
+    if (isMissingApiRoute(res.status, payload)) {
+      throw new MetaTokenError(
+        'Server sync endpoint is unavailable on this preview (status 404). Refresh the dev preview and try again.',
+        false,
+        404
+      );
+    }
     const errMsg =
       typeof payload === 'object' && payload !== null && 'error' in payload
         ? String((payload as { error: unknown }).error)
-        : `Could not sync Facebook account (status ${res.status}).`;
+        : `Server sync endpoint returned an unexpected response (status ${res.status}).`;
     const isTokenIssue =
       typeof payload === 'object' && payload !== null && 'tokenIssue' in payload
         ? Boolean((payload as { tokenIssue: unknown }).tokenIssue)
@@ -751,6 +1037,7 @@ export async function startMetaReelUpload(params: {
   accessToken?: string;
 }): Promise<{
   sessionId: string;
+  sealedSession?: string;
   videoId: string;
   pageName: string;
   sealedToken?: string | null;
@@ -800,6 +1087,7 @@ export async function startMetaReelUpload(params: {
 
   return payload as {
     sessionId: string;
+    sealedSession?: string;
     videoId: string;
     pageName: string;
     sealedToken?: string | null;
@@ -807,47 +1095,129 @@ export async function startMetaReelUpload(params: {
   };
 }
 
+export const REEL_CHUNK_BYTES = Math.floor(3.5 * 1024 * 1024); // 3.5 MB per chunk (safely under Vercel's 4.5 MB limit)
+
+export interface ReelUploadProgress {
+  loaded: number;
+  total: number;
+  percent: number;
+  chunkIndex: number;
+  chunkCount: number;
+}
+
 export async function uploadMetaReelBinary(params: {
   sessionId: string;
+  sealedSession?: string;
   file: File;
-}): Promise<{ ok: true; videoId: string }> {
-  const idToken = await getFreshFirebaseIdToken();
-  const contentType = params.file.type?.startsWith('video/')
-    ? params.file.type
-    : 'application/octet-stream';
+  onProgress?: (progress: ReelUploadProgress) => void;
+}): Promise<{ ok: true; videoId: string; sealedSession?: string }> {
+  const totalBytes = params.file.size;
+  const chunkCount = Math.max(1, Math.ceil(totalBytes / REEL_CHUNK_BYTES));
+  let activeSealedSession = params.sealedSession;
+  let lastVideoId = '';
 
-  const res = await fetch(
-    `/api/meta/reels/upload?sessionId=${encodeURIComponent(params.sessionId)}`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': contentType,
-        Authorization: `Bearer ${idToken}`,
-      },
-      body: params.file,
+  for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex++) {
+    const offset = chunkIndex * REEL_CHUNK_BYTES;
+    const end = Math.min(totalBytes, offset + REEL_CHUNK_BYTES);
+    const chunk = params.file.slice(offset, end);
+
+    params.onProgress?.({
+      loaded: offset,
+      total: totalBytes,
+      percent: totalBytes > 0 ? Math.min(99, Math.round((offset / totalBytes) * 100)) : 0,
+      chunkIndex: chunkIndex + 1,
+      chunkCount,
+    });
+
+    let chunkDone = false;
+    let lastError: Error | null = null;
+
+    for (let attempt = 0; attempt < 3 && !chunkDone; attempt++) {
+      try {
+        const idToken = await getFreshFirebaseIdToken();
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/octet-stream',
+          Authorization: `Bearer ${idToken}`,
+          'x-upload-offset': String(offset),
+          'x-file-size': String(totalBytes),
+        };
+        if (activeSealedSession) {
+          headers['x-reel-session'] = activeSealedSession;
+        }
+
+        const res = await fetch(
+          `/api/meta/reels/upload?sessionId=${encodeURIComponent(params.sessionId)}`,
+          {
+            method: 'POST',
+            headers,
+            body: chunk,
+          }
+        );
+
+        let payload: unknown = null;
+        try {
+          payload = await res.json();
+        } catch {
+          payload = null;
+        }
+
+        if (!res.ok) {
+          const errMsg =
+            typeof payload === 'object' && payload !== null && 'error' in payload
+              ? String((payload as { error: unknown }).error)
+              : `Failed to upload video chunk ${chunkIndex + 1}/${chunkCount} (status ${res.status}).`;
+          const retryable = res.status >= 500 || res.status === 429;
+          if (!retryable || attempt === 2) {
+            throw new Error(errMsg);
+          }
+          lastError = new Error(errMsg);
+          await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+          continue;
+        }
+
+        const data = payload as {
+          ok: true;
+          videoId: string;
+          sealedSession?: string;
+        };
+        lastVideoId = data.videoId;
+        if (data.sealedSession) {
+          activeSealedSession = data.sealedSession;
+        }
+        chunkDone = true;
+      } catch (err) {
+        lastError =
+          err instanceof Error
+            ? err
+            : new Error(`Failed to upload video chunk ${chunkIndex + 1}/${chunkCount}.`);
+        const isNetworkError =
+          err instanceof TypeError || /timed out|network/i.test(lastError.message);
+        if (!isNetworkError || attempt === 2) {
+          throw lastError;
+        }
+        await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+      }
     }
-  );
 
-  let payload: unknown = null;
-  try {
-    payload = await res.json();
-  } catch {
-    payload = null;
+    if (!chunkDone) {
+      throw lastError ?? new Error('Video upload failed unexpectedly.');
+    }
+
+    params.onProgress?.({
+      loaded: end,
+      total: totalBytes,
+      percent: totalBytes > 0 ? Math.round((end / totalBytes) * 100) : 100,
+      chunkIndex: chunkIndex + 1,
+      chunkCount,
+    });
   }
 
-  if (!res.ok) {
-    const errMsg =
-      typeof payload === 'object' && payload !== null && 'error' in payload
-        ? String((payload as { error: unknown }).error)
-        : `Failed to upload video file (status ${res.status}).`;
-    throw new Error(errMsg);
-  }
-
-  return payload as { ok: true; videoId: string };
+  return { ok: true, videoId: lastVideoId, sealedSession: activeSealedSession };
 }
 
 export async function publishMetaReel(params: {
   sessionId: string;
+  sealedSession?: string;
   description: string;
   videoState: 'PUBLISHED' | 'DRAFT';
 }): Promise<{
@@ -860,17 +1230,22 @@ export async function publishMetaReel(params: {
   success: boolean;
 }> {
   const idToken = await getFreshFirebaseIdToken();
+  const body: Record<string, string> = {
+    sessionId: params.sessionId,
+    description: params.description.trim().slice(0, 2200),
+    videoState: params.videoState,
+  };
+  if (params.sealedSession) {
+    body.sealedSession = params.sealedSession;
+  }
+
   const res = await fetch('/api/meta/reels/publish', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${idToken}`,
     },
-    body: JSON.stringify({
-      sessionId: params.sessionId,
-      description: params.description.trim().slice(0, 2200),
-      videoState: params.videoState,
-    }),
+    body: JSON.stringify(body),
   });
 
   let payload: unknown = null;
@@ -913,6 +1288,213 @@ export async function cancelMetaReelUpload(sessionId: string): Promise<void> {
   } catch {
     // Best-effort cleanup; server also sweeps expired sessions automatically
   }
+}
+
+export interface R2StatusInfo {
+  configured: boolean;
+  missing: string[];
+  maxFileBytes: number;
+  publicDomain: boolean;
+}
+
+export async function fetchR2Status(): Promise<R2StatusInfo | null> {
+  try {
+    const idToken = await getFreshFirebaseIdToken();
+    const res = await fetch('/api/r2/status', {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as R2StatusInfo;
+  } catch {
+    return null;
+  }
+}
+
+export async function uploadVideoToR2(params: {
+  file: File;
+  onProgress?: (progress: { loaded: number; total: number; percent: number }) => void;
+}): Promise<{ objectKey: string }> {
+  const idToken = await getFreshFirebaseIdToken();
+  const contentType = params.file.type?.startsWith('video/')
+    ? params.file.type
+    : 'video/mp4';
+
+  const presignRes = await fetch('/api/r2/presign', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({
+      fileName: params.file.name,
+      contentType,
+      fileSize: params.file.size,
+    }),
+  });
+
+  let presignPayload: unknown = null;
+  try {
+    presignPayload = await presignRes.json();
+  } catch {
+    presignPayload = null;
+  }
+
+  if (!presignRes.ok) {
+    const errMsg =
+      typeof presignPayload === 'object' &&
+      presignPayload !== null &&
+      'error' in presignPayload
+        ? String((presignPayload as { error: unknown }).error)
+        : `Could not prepare Cloudflare R2 upload (status ${presignRes.status}).`;
+    throw new Error(errMsg);
+  }
+
+  const { objectKey, uploadUrl, contentType: signedContentType } = presignPayload as {
+    objectKey: string;
+    uploadUrl: string;
+    contentType: string;
+  };
+
+  await new Promise<void>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', uploadUrl, true);
+    xhr.setRequestHeader('Content-Type', signedContentType || contentType);
+
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable && evt.total > 0) {
+        params.onProgress?.({
+          loaded: evt.loaded,
+          total: evt.total,
+          percent: Math.min(100, Math.round((evt.loaded / evt.total) * 100)),
+        });
+      }
+    };
+
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        params.onProgress?.({
+          loaded: params.file.size,
+          total: params.file.size,
+          percent: 100,
+        });
+        resolve();
+      } else {
+        reject(
+          new Error(
+            `Cloudflare R2 upload failed (status ${xhr.status}). Check your R2 bucket CORS policy allows PUT from this domain.`
+          )
+        );
+      }
+    };
+
+    xhr.onerror = () => {
+      reject(
+        new Error(
+          'Could not connect to Cloudflare R2 from the browser. Verify CORS is enabled on your R2 bucket for PUT requests.'
+        )
+      );
+    };
+
+    xhr.ontimeout = () => {
+      reject(new Error('Cloudflare R2 upload timed out. Please try again.'));
+    };
+
+    xhr.send(params.file);
+  });
+
+  return { objectKey };
+}
+
+export async function deleteR2Object(objectKey: string): Promise<void> {
+  try {
+    const idToken = await getFreshFirebaseIdToken();
+    await fetch('/api/r2/delete', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({ objectKey }),
+    });
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
+export async function publishReelFromR2Url(params: {
+  pageId: string;
+  fbUserId?: string;
+  sealedToken?: string;
+  accessToken?: string;
+  objectKey: string;
+  description: string;
+  videoState: 'PUBLISHED' | 'DRAFT';
+}): Promise<{
+  ok: true;
+  videoId: string;
+  pageId: string;
+  pageName: string;
+  videoState: 'PUBLISHED' | 'DRAFT';
+  objectKey: string;
+  permalinkUrl: string | null;
+  sealedToken?: string | null;
+  tokenHint?: string | null;
+  success: boolean;
+}> {
+  const idToken = await getFreshFirebaseIdToken();
+  const body: Record<string, string> = {
+    pageId: params.pageId.trim(),
+    objectKey: params.objectKey,
+    description: params.description.trim().slice(0, 2200),
+    videoState: params.videoState,
+  };
+  if (params.fbUserId?.trim()) body.fbUserId = params.fbUserId.trim();
+  if (params.sealedToken?.trim()) body.sealedToken = params.sealedToken.trim();
+  if (params.accessToken?.trim()) body.accessToken = params.accessToken.trim();
+
+  const res = await fetch('/api/meta/reels/publish-url', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(body),
+  });
+
+  let payload: unknown = null;
+  try {
+    payload = await res.json();
+  } catch {
+    payload = null;
+  }
+
+  if (!res.ok) {
+    const errMsg =
+      typeof payload === 'object' && payload !== null && 'error' in payload
+        ? String((payload as { error: unknown }).error)
+        : `Failed to publish Reel from Cloudflare R2 (status ${res.status}).`;
+    const isTokenIssue =
+      typeof payload === 'object' && payload !== null && 'tokenIssue' in payload
+        ? Boolean((payload as { tokenIssue: unknown }).tokenIssue)
+        : res.status === 401;
+    throw new MetaTokenError(errMsg, isTokenIssue, res.status);
+  }
+
+  return payload as {
+    ok: true;
+    videoId: string;
+    pageId: string;
+    pageName: string;
+    videoState: 'PUBLISHED' | 'DRAFT';
+    objectKey: string;
+    permalinkUrl: string | null;
+    sealedToken?: string | null;
+    tokenHint?: string | null;
+    success: boolean;
+  };
 }
 
 export async function fetchReelPosts(userId: string): Promise<ReelPost[]> {
