@@ -18,6 +18,8 @@ import {
   XCircle,
 } from 'lucide-react';
 import { CustomSelect } from '../ui/CustomSelect';
+import { PageAvatar } from '../ui/PageAvatar';
+import { ConfirmDialog } from '../ui/ConfirmDialog';
 import {
   addFbPage,
   callMetaSyncApi,
@@ -120,9 +122,10 @@ export function AccountsSection({
   const [tokenError, setTokenError] = useState('');
   const [syncWarnings, setSyncWarnings] = useState<string[]>([]);
 
-  // Unlink Confirmation Modal
+  // Unlink / Remove Confirmation Modals
   const [unlinkTarget, setUnlinkTarget] = useState<FbAccount | null>(null);
   const [unlinkLoading, setUnlinkLoading] = useState(false);
+  const [removePageTarget, setRemovePageTarget] = useState<FbPage | null>(null);
 
   // Manual Add Page Modal (optional fallback)
   const [pageModalAccount, setPageModalAccount] = useState<FbAccount | null>(null);
@@ -667,14 +670,19 @@ export function AccountsSection({
                             {accountPages.map((pg) => (
                               <tr key={pg.id}>
                                 <td className="py-2.5 pr-4 whitespace-nowrap">
-                                  <span className="font-semibold text-[#0B1220]">
-                                    {pg.name}
-                                  </span>
-                                  {pg.handle && (
-                                    <span className="ml-2 text-[#64748B]">
-                                      {pg.handle}
-                                    </span>
-                                  )}
+                                  <div className="flex items-center gap-2.5">
+                                    <PageAvatar name={pg.name} fbPageId={pg.fbPageId} size="sm" />
+                                    <div className="min-w-0">
+                                      <span className="font-semibold text-[#0B1220]">
+                                        {pg.name}
+                                      </span>
+                                      {pg.handle && (
+                                        <span className="ml-2 text-[#64748B]">
+                                          {pg.handle}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
                                 </td>
                                 <td className="py-2.5 px-3 text-[#526075] whitespace-nowrap">
                                   {pg.category}
@@ -698,7 +706,7 @@ export function AccountsSection({
                                   <button
                                     type="button"
                                     disabled={busyPageId === pg.id}
-                                    onClick={() => void handleDeletePage(pg)}
+                                    onClick={() => setRemovePageTarget(pg)}
                                     aria-label={`Remove ${pg.name}`}
                                     className="inline-flex items-center gap-1 text-[#64748B] hover:text-[#B91C1C] transition-colors disabled:opacity-50"
                                   >
@@ -1199,6 +1207,20 @@ export function AccountsSection({
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={Boolean(removePageTarget)}
+        title={removePageTarget ? `Remove "${removePageTarget.name}"?` : 'Remove page?'}
+        description="This will remove the Page from your F10 workspace along with its saved tags and stats. You can bring it back later by re-syncing the account."
+        confirmLabel="Remove Page"
+        busy={Boolean(removePageTarget && busyPageId === removePageTarget.id)}
+        onCancel={() => setRemovePageTarget(null)}
+        onConfirm={() => {
+          if (!removePageTarget) return;
+          const target = removePageTarget;
+          void handleDeletePage(target).finally(() => setRemovePageTarget(null));
+        }}
+      />
     </div>
   );
 }

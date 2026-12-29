@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { CustomSelect, type SelectDotTone } from '../ui/CustomSelect';
+import { PageAvatar } from '../ui/PageAvatar';
 import {
   updateFbPage,
   type FbAccount,
@@ -573,11 +574,16 @@ export function AnalyticsSection({
                           className="hover:bg-[#F7F9FC]/70 transition-colors"
                         >
                           <td className="py-3 px-5 whitespace-nowrap">
-                            <p className="font-semibold text-[#0B1220]">{pg.name}</p>
-                            <p className="text-xs text-[#64748B]">
-                              {pg.handle ? `${pg.handle} · ` : ''}
-                              {pg.category}
-                            </p>
+                            <div className="flex items-center gap-2.5">
+                              <PageAvatar name={pg.name} fbPageId={pg.fbPageId} size="sm" />
+                              <div className="min-w-0">
+                                <p className="font-semibold text-[#0B1220]">{pg.name}</p>
+                                <p className="text-xs text-[#64748B]">
+                                  {pg.handle ? `${pg.handle} · ` : ''}
+                                  {pg.category}
+                                </p>
+                              </div>
+                            </div>
                           </td>
                           <td className="py-3 px-4 text-xs text-[#526075] whitespace-nowrap">
                             {parentAcc?.name ?? '—'}

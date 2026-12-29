@@ -41,6 +41,7 @@ export interface FbPage {
   fbPageId?: string;
   category: string;
   status: FbPageStatus;
+  tags: string[];
   followers: number;
   reach30d: number;
   views30d: number;
@@ -49,6 +50,26 @@ export interface FbPage {
   lastSyncedAt: Timestamp | null;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
+}
+
+export const MAX_PAGE_TAGS = 10;
+export const MAX_PAGE_TAG_LEN = 28;
+
+export function sanitizePageTags(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const clean: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const normalized = entry.replace(/\s+/g, ' ').trim().slice(0, MAX_PAGE_TAG_LEN);
+    if (!normalized) continue;
+    const key = normalized.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    clean.push(normalized);
+    if (clean.length >= MAX_PAGE_TAGS) break;
+  }
+  return clean;
 }
 
 export interface SyncedMetaPage {
@@ -788,6 +809,7 @@ export async function fetchWorkspaceData(userId: string): Promise<{
             : d.status === 'paused'
             ? 'paused'
             : 'active',
+        tags: sanitizePageTags(d.tags),
         followers: typeof d.followers === 'number' ? d.followers : 0,
         reach30d: typeof d.reach30d === 'number' ? d.reach30d : 0,
         views30d: typeof d.views30d === 'number' ? d.views30d : 0,
@@ -953,6 +975,69 @@ export async function updateFbPage(
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
+}
+
+export async function updateFbPageTags(
+  userId: string,
+  pageId: string,
+  tags: string[]
+): Promise<string[]> {
+  const clean = sanitizePageTags(tags);
+  const path = `users/${userId}/fbPages/${pageId}`;
+  try {
+    await updateDoc(doc(db, path), {
+      tags: clean,
+      updatedAt: serverTimestamp(),
+    });
+    return clean;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function bulkUpdateFbPageTags(params: {
+  userId: string;
+  pageIds: string[];
+  currentTagsById: Map<string, string[]>;
+  addTag?: string;
+  removeTag?: string;
+}): Promise<Map<string, string[]>> {
+  const { userId, pageIds, currentTagsById, addTag, removeTag } = params;
+  const updatedMap = new Map<string, string[]>();
+  const addClean = addTag ? addTag.replace(/\s+/g, ' ').trim().slice(0, MAX_PAGE_TAG_LEN) : '';
+  const removeLower = removeTag ? removeTag.trim().toLowerCase() : '';
+
+  const ops: { pageId: string; nextTags: string[] }[] = [];
+  for (const pageId of pageIds) {
+    const existing = currentTagsById.get(pageId) ?? [];
+    let next = existing;
+    if (addClean) {
+      next = sanitizePageTags([...next, addClean]);
+    }
+    if (removeLower) {
+      next = next.filter((t) => t.toLowerCase() !== removeLower);
+    }
+    updatedMap.set(pageId, next);
+    ops.push({ pageId, nextTags: next });
+  }
+
+  for (let i = 0; i < ops.length; i += 400) {
+    const chunk = ops.slice(i, i + 400);
+    const batch = writeBatch(db);
+    for (const op of chunk) {
+      batch.update(doc(db, `users/${userId}/fbPages/${op.pageId}`), {
+        tags: op.nextTags,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `users/${userId}/fbPages`);
+    }
+  }
+
+  return updatedMap;
 }
 
 export async function removeFbPage(userId: string, pageId: string): Promise<void> {

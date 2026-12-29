@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { CustomSelect } from './ui/CustomSelect';
+import { ConfirmDialog } from './ui/ConfirmDialog';
 import {
   auth,
   createAccountAsAdmin,
@@ -124,6 +125,7 @@ export function AdminPanel({ user, onNavigateHome, onNavigateWorkspace }: AdminP
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [eventFilter, setEventFilter] = useState<EventFilter>('all');
   const [busyUid, setBusyUid] = useState<string | null>(null);
+  const [suspendTarget, setSuspendTarget] = useState<UserProfile | null>(null);
 
   // Create Account Modal
   const [modalOpen, setModalOpen] = useState(false);
@@ -831,7 +833,13 @@ export function AdminPanel({ user, onNavigateHome, onNavigateWorkspace }: AdminP
                                   <button
                                     type="button"
                                     disabled={isBusy}
-                                    onClick={() => void handleToggleStatus(account)}
+                                    onClick={() => {
+                                      if (account.status === 'active') {
+                                        setSuspendTarget(account);
+                                      } else {
+                                        void handleToggleStatus(account);
+                                      }
+                                    }}
                                     className="min-h-[32px] px-2.5 rounded-md border border-[#E2E8F0] hover:bg-[#EEF3F8] text-xs font-medium text-[#0B1220] inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
                                   >
                                     {isBusy ? (
@@ -1134,6 +1142,25 @@ export function AdminPanel({ user, onNavigateHome, onNavigateWorkspace }: AdminP
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={Boolean(suspendTarget)}
+        title={suspendTarget ? `Suspend ${suspendTarget.displayName}?` : 'Suspend user?'}
+        description={
+          suspendTarget
+            ? `${suspendTarget.email} will lose access to their F10 workspace until reactivated.`
+            : ''
+        }
+        confirmLabel="Suspend User"
+        tone="danger"
+        busy={Boolean(suspendTarget && busyUid === suspendTarget.uid)}
+        onCancel={() => setSuspendTarget(null)}
+        onConfirm={() => {
+          if (!suspendTarget) return;
+          const target = suspendTarget;
+          void handleToggleStatus(target).finally(() => setSuspendTarget(null));
+        }}
+      />
     </div>
   );
 }

@@ -70,7 +70,6 @@ export function CustomSelect<T extends string = string>({
 }: CustomSelectProps<T>) {
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
   const [open, setOpen] = useState(false);
@@ -155,13 +154,6 @@ export function CustomSelect<T extends string = string>({
     },
     [onChange, closeMenu]
   );
-
-  // Focus search input when opening searchable menu
-  useEffect(() => {
-    if (open && showSearch) {
-      window.requestAnimationFrame(() => searchInputRef.current?.focus());
-    }
-  }, [open, showSearch]);
 
   // Keep menu anchored cleanly on scroll / resize
   useEffect(() => {
@@ -345,7 +337,6 @@ export function CustomSelect<T extends string = string>({
                     aria-hidden="true"
                   />
                   <input
-                    ref={searchInputRef}
                     type="text"
                     value={query}
                     onChange={(e) => {

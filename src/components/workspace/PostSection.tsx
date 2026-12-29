@@ -11,6 +11,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   ChevronDown,
+  Clock,
   Copy,
   ExternalLink,
   Eye,
@@ -22,12 +23,15 @@ import {
   Play,
   RotateCcw,
   Send,
+  ShieldCheck,
   Trash2,
   Upload,
   X,
   XCircle,
 } from 'lucide-react';
 import { PagePickerModal } from './PagePickerModal';
+import { PageAvatar } from '../ui/PageAvatar';
+import { ConfirmDialog } from '../ui/ConfirmDialog';
 import {
   deleteR2Object,
   deleteReelPost,
@@ -85,14 +89,136 @@ interface QueuedVideoItem {
   results: PagePublishResult[];
 }
 
+type ScheduledJobStatus = 'waiting' | 'publishing' | 'done' | 'failed' | 'canceled';
+
+interface RawPublishJob {
+  itemId: string;
+  pageDocId: string;
+  fbPageId: string;
+  pageName: string;
+  accountId: string;
+  objectKey: string;
+  fileName: string;
+  caption: string;
+  videoState: PublishMode;
+}
+
+interface ScheduledPostJob extends RawPublishJob {
+  id: string;
+  scheduledAt: number;
+  status: ScheduledJobStatus;
+  videoId?: string;
+  permalinkUrl?: string | null;
+  errorMessage?: string;
+}
+
 const MAX_FILE_BYTES = 1024 * 1024 * 1024; // 1 GB direct Cloudflare R2 limit
 const NUMERIC_ID_RE = /^\d{5,32}$/;
 const MAX_CONCURRENT_R2_UPLOADS = 2;
+const SPAM_SHIELD_WINDOW_MS = 10 * 60 * 1000; // Mandatory 10-minute randomized spread
 
-function makeQueueId(): string {
+function makeQueueId(prefix = 'q'): string {
   const bytes = new Uint8Array(5);
   crypto.getRandomValues(bytes);
-  return `q_${Date.now()}_${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+  return `${prefix}_${Date.now()}_${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+}
+
+function cryptoRandomFloat(): number {
+  const arr = new Uint32Array(1);
+  crypto.getRandomValues(arr);
+  return arr[0] / 0x100000000;
+}
+
+/**
+ * Mandatory always-on Spam Shield scheduler.
+ * 1) Cryptographically shuffles all (video, page) jobs.
+ * 2) Separates identical pages so consecutive hits on the same Page are minimized.
+ * 3) Dispatches job #1 immediately, then spreads remaining jobs randomly across the next 10 minutes.
+ */
+function shuffleAndScheduleJobs(
+  rawJobs: RawPublishJob[],
+  windowMs = SPAM_SHIELD_WINDOW_MS
+): ScheduledPostJob[] {
+  const shuffled = [...rawJobs];
+  for (let i = shuffled.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(cryptoRandomFloat() * (i + 1));
+    [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+  }
+
+  // Light separation pass to avoid hitting the same Page back-to-back
+  for (let i = 1; i < shuffled.length; i += 1) {
+    if (shuffled[i].pageDocId !== shuffled[i - 1].pageDocId) continue;
+    let swapIdx = -1;
+    for (let j = i + 1; j < shuffled.length; j += 1) {
+      if (shuffled[j].pageDocId !== shuffled[i - 1].pageDocId) {
+        swapIdx = j;
+        break;
+      }
+    }
+    if (swapIdx !== -1) {
+      [shuffled[i], shuffled[swapIdx]] = [shuffled[swapIdx], shuffled[i]];
+    }
+  }
+
+  const now = Date.now();
+  if (shuffled.length <= 1) {
+    return shuffled.map((job) => ({
+      ...job,
+      id: makeQueueId('job'),
+      scheduledAt: now,
+      status: 'waiting' as const,
+    }));
+  }
+
+  const remaining = shuffled.length - 1;
+  const segWidth = windowMs / remaining;
+  let prevOffset = 0;
+
+  return shuffled.map((job, idx) => {
+    if (idx === 0) {
+      return {
+        ...job,
+        id: makeQueueId('job'),
+        scheduledAt: now,
+        status: 'waiting' as const,
+      };
+    }
+
+    const segStart = (idx - 1) * segWidth;
+    const minJitter = segStart + segWidth * 0.12;
+    const maxJitter = segStart + segWidth * 0.94;
+    const rawOffset = minJitter + cryptoRandomFloat() * Math.max(1, maxJitter - minJitter);
+    const minGap = Math.min(2000, Math.max(250, segWidth * 0.15));
+    const offset = Math.min(windowMs, Math.max(prevOffset + minGap, rawOffset));
+    prevOffset = offset;
+
+    return {
+      ...job,
+      id: makeQueueId('job'),
+      scheduledAt: Math.round(now + offset),
+      status: 'waiting' as const,
+    };
+  });
+}
+
+function formatCountdown(ms: number): string {
+  const totalSec = Math.max(0, Math.ceil(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function formatClockTime(epochMs: number): string {
+  try {
+    return new Date(epochMs).toLocaleTimeString('en-US', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
+  } catch {
+    return '';
+  }
 }
 
 function formatFileSize(bytes: number): string {
@@ -180,13 +306,40 @@ export function PostSection({
   const [dragOver, setDragOver] = useState(false);
   const [dropError, setDropError] = useState('');
   const [publishMode, setPublishMode] = useState<PublishMode>('PUBLISHED');
-  const [publishingAll, setPublishingAll] = useState(false);
+  const [batchActive, setBatchActive] = useState(false);
+
+  // Always-on Spam Shield queue state & refs
+  const [scheduledJobs, setScheduledJobs] = useState<ScheduledPostJob[]>([]);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const scheduledJobsRef = useRef<ScheduledPostJob[]>([]);
+  const dispatchTimerRef = useRef<number | null>(null);
+  const batchCanceledRef = useRef(false);
+  const batchRunningRef = useRef(false);
+
+  // Keep latest maps in refs so scheduled callbacks never read stale tokens/accounts
+  const accountByIdRef = useRef(accountById);
+  const sealedTokensRef = useRef(sealedTokens);
+  useEffect(() => {
+    accountByIdRef.current = accountById;
+  }, [accountById]);
+  useEffect(() => {
+    sealedTokensRef.current = sealedTokens;
+  }, [sealedTokens]);
 
   // Page picker modal state
   const [pickerItemId, setPickerItemId] = useState<string | null>(null);
 
   // Lightbox video preview modal state
   const [previewItem, setPreviewItem] = useState<QueuedVideoItem | null>(null);
+
+  // Confirmation modal for all remove/delete/cancel actions
+  const [pendingConfirm, setPendingConfirm] = useState<
+    | { kind: 'remove_video'; itemId: string; fileName: string }
+    | { kind: 'delete_history'; postId: string; pageName: string }
+    | { kind: 'cancel_batch'; waitingCount: number }
+    | { kind: 'clear_done'; count: number }
+    | null
+  >(null);
 
   // Inline token prompt (ONLY shown if a specific account triggers a token issue)
   const [tokenPromptAccountId, setTokenPromptAccountId] = useState<string | null>(null);
@@ -210,9 +363,38 @@ export function PostSection({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      batchCanceledRef.current = true;
+      if (dispatchTimerRef.current !== null) {
+        window.clearTimeout(dispatchTimerRef.current);
+        dispatchTimerRef.current = null;
+      }
       queueRef.current.forEach((item) => URL.revokeObjectURL(item.previewUrl));
     };
   }, []);
+
+  const hasWaitingScheduledJobs = useMemo(
+    () => scheduledJobs.some((j) => j.status === 'waiting'),
+    [scheduledJobs]
+  );
+
+  // 1-second ticker only while Spam Shield has waiting/active jobs
+  useEffect(() => {
+    if (!batchActive && !hasWaitingScheduledJobs) return;
+    setNowTick(Date.now());
+    const id = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [batchActive, hasWaitingScheduledJobs]);
+
+  // Warn before closing tab if scheduled posts are still pending
+  useEffect(() => {
+    if (!hasWaitingScheduledJobs && !batchActive) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [hasWaitingScheduledJobs, batchActive]);
 
   useEffect(() => {
     let active = true;
@@ -258,8 +440,23 @@ export function PostSection({
   };
 
   const patchItem = (id: string, updater: (prev: QueuedVideoItem) => QueuedVideoItem) => {
-    setQueue((prev) => prev.map((item) => (item.id === id ? updater(item) : item)));
+    setQueue((prev) => {
+      const next = prev.map((item) => (item.id === id ? updater(item) : item));
+      queueRef.current = next;
+      return next;
+    });
   };
+
+  const updateScheduledJobs = (updater: (prev: ScheduledPostJob[]) => ScheduledPostJob[]) => {
+    const next = updater(scheduledJobsRef.current);
+    scheduledJobsRef.current = next;
+    if (mountedRef.current) setScheduledJobs(next);
+  };
+
+  const isItemLockedByShield = (itemId: string): boolean =>
+    scheduledJobsRef.current.some(
+      (j) => j.itemId === itemId && (j.status === 'waiting' || j.status === 'publishing')
+    );
 
   // Pump background direct-to-R2 uploads with concurrency cap
   const pumpR2Uploads = () => {
@@ -427,7 +624,7 @@ export function PostSection({
 
   const handleRemoveItem = (itemId: string) => {
     const target = queueRef.current.find((item) => item.id === itemId);
-    if (!target || target.isPublishing) return;
+    if (!target || target.isPublishing || isItemLockedByShield(itemId)) return;
 
     URL.revokeObjectURL(target.previewUrl);
     // Clean up unpublished object from R2 so unused clips don't pile up
@@ -444,18 +641,16 @@ export function PostSection({
 
   const handleApplyCaptionToAll = (caption: string) => {
     setQueue((prev) =>
-      prev.map((item) => ({
-        ...item,
-        caption,
-      }))
+      prev.map((item) => (isItemLockedByShield(item.id) ? item : { ...item, caption }))
     );
-    onNotify('Caption applied to all videos in the queue.');
+    onNotify('Caption applied to unlocked videos in the queue.');
   };
 
   const handleSavePagesForItem = (selectedPageIds: string[], applyToAll: boolean) => {
     if (!pickerItemId) return;
     setQueue((prev) =>
       prev.map((item) => {
+        if (isItemLockedByShield(item.id)) return item;
         if (applyToAll || item.id === pickerItemId) {
           return { ...item, selectedPageIds };
         }
@@ -466,20 +661,246 @@ export function PostSection({
     if (applyToAll) {
       onNotify(
         selectedPageIds.length > 0
-          ? `Assigned ${selectedPageIds.length} page(s) to all videos.`
-          : 'Cleared page assignments for all videos.'
+          ? `Assigned ${selectedPageIds.length} page(s) to unlocked videos.`
+          : 'Cleared page assignments for unlocked videos.'
       );
     }
   };
 
-  const publishSingleItem = async (
-    item: QueuedVideoItem,
-    onlyFailed = false
-  ): Promise<{ succeeded: number; failed: number }> => {
-    if (!item.objectKey || item.uploadState !== 'ready' || item.selectedPageIds.length === 0) {
-      return { succeeded: 0, failed: 0 };
+  const upsertItemResult = (itemId: string, result: PagePublishResult) => {
+    patchItem(itemId, (prev) => {
+      const filtered = prev.results.filter((r) => r.pageDocId !== result.pageDocId);
+      return {
+        ...prev,
+        results: [...filtered, result],
+      };
+    });
+  };
+
+  const executeScheduledJob = async (job: ScheduledPostJob): Promise<'done' | 'failed'> => {
+    const parentAccount = accountByIdRef.current.get(job.accountId);
+    const parentFbUserId = parentAccount?.fbUserId;
+    const storedSealed = parentFbUserId ? sealedTokensRef.current.get(parentFbUserId) : undefined;
+    const freshOverride = parentAccount ? freshTokensRef.current.get(parentAccount.id) : undefined;
+
+    try {
+      const res = await publishReelFromR2Url({
+        pageId: job.fbPageId,
+        fbUserId: parentFbUserId,
+        sealedToken: freshOverride ? undefined : storedSealed,
+        ...(freshOverride ? { accessToken: freshOverride } : {}),
+        objectKey: job.objectKey,
+        description: job.caption,
+        videoState: job.videoState,
+      });
+
+      if (freshOverride && res.sealedToken && parentAccount && parentFbUserId) {
+        await saveSealedToken({
+          userId,
+          accountId: parentAccount.id,
+          fbUserId: parentFbUserId,
+          sealedToken: res.sealedToken,
+          tokenHint: res.tokenHint ?? undefined,
+        });
+        await updateFbAccountStatus(userId, parentAccount.id, 'connected');
+        freshTokensRef.current.delete(parentAccount.id);
+        void onReload();
+      }
+
+      const status: ReelPostStatus = job.videoState === 'DRAFT' ? 'draft' : 'published';
+      const resolvedPageName = res.pageName || job.pageName;
+
+      upsertItemResult(job.itemId, {
+        pageDocId: job.pageDocId,
+        fbPageId: job.fbPageId,
+        pageName: resolvedPageName,
+        status,
+        videoId: res.videoId,
+        permalinkUrl: res.permalinkUrl,
+      });
+
+      updateScheduledJobs((prev) =>
+        prev.map((j) =>
+          j.id === job.id
+            ? {
+                ...j,
+                pageName: resolvedPageName,
+                status: 'done',
+                videoId: res.videoId,
+                permalinkUrl: res.permalinkUrl,
+              }
+            : j
+        )
+      );
+
+      await recordReelPost(userId, {
+        accountId: job.accountId,
+        pageDocId: job.pageDocId,
+        fbPageId: job.fbPageId,
+        pageName: resolvedPageName,
+        videoId: res.videoId,
+        caption: job.caption,
+        fileName: job.fileName,
+        permalinkUrl: res.permalinkUrl,
+        status,
+      }).catch(() => {});
+
+      return 'done';
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Publishing failed. Please retry.';
+      const isTokenIssue = err instanceof MetaTokenError && err.tokenIssue;
+      if (isTokenIssue && parentAccount && mountedRef.current) {
+        setTokenPromptAccountId(parentAccount.id);
+        setTokenPromptMessage(`${parentAccount.name}: ${message}`);
+        try {
+          await updateFbAccountStatus(userId, parentAccount.id, 'token_expiring');
+        } catch {
+          // Keep UI responsive
+        }
+      }
+
+      upsertItemResult(job.itemId, {
+        pageDocId: job.pageDocId,
+        fbPageId: job.fbPageId,
+        pageName: job.pageName,
+        status: 'failed',
+        errorMessage: message,
+      });
+
+      updateScheduledJobs((prev) =>
+        prev.map((j) =>
+          j.id === job.id
+            ? {
+                ...j,
+                status: 'failed',
+                errorMessage: message,
+              }
+            : j
+        )
+      );
+
+      await recordReelPost(userId, {
+        accountId: job.accountId,
+        pageDocId: job.pageDocId,
+        fbPageId: job.fbPageId,
+        pageName: job.pageName,
+        caption: job.caption,
+        fileName: job.fileName,
+        status: 'failed',
+        errorMessage: message,
+      }).catch(() => {});
+
+      return 'failed';
+    }
+  };
+
+  const finishBatch = () => {
+    if (dispatchTimerRef.current !== null) {
+      window.clearTimeout(dispatchTimerRef.current);
+      dispatchTimerRef.current = null;
+    }
+    batchRunningRef.current = false;
+    if (!mountedRef.current) return;
+    setBatchActive(false);
+
+    const all = scheduledJobsRef.current;
+    const done = all.filter((j) => j.status === 'done').length;
+    const failed = all.filter((j) => j.status === 'failed').length;
+    const canceled = all.filter((j) => j.status === 'canceled').length;
+
+    void refreshHistoryQuietly();
+
+    if (canceled > 0) {
+      onNotify(`Batch canceled: ${done} posted, ${failed} failed, ${canceled} stopped.`);
+    } else if (failed === 0 && done > 0) {
+      onNotify(`Spam Shield finished: ${done} post(s) sent safely.`);
+    } else if (done > 0 && failed > 0) {
+      onNotify(`Spam Shield finished: ${done} succeeded, ${failed} failed.`);
+    } else if (failed > 0) {
+      onNotify(`${failed} post(s) failed. Check errors on each card.`);
+    }
+  };
+
+  const runNextScheduledJob = () => {
+    if (!mountedRef.current || batchCanceledRef.current) {
+      finishBatch();
+      return;
     }
 
+    const nextJob = scheduledJobsRef.current.find((j) => j.status === 'waiting');
+    if (!nextJob) {
+      finishBatch();
+      return;
+    }
+
+    const delay = nextJob.scheduledAt - Date.now();
+    if (delay > 150) {
+      dispatchTimerRef.current = window.setTimeout(runNextScheduledJob, delay);
+      return;
+    }
+
+    dispatchTimerRef.current = null;
+    updateScheduledJobs((prev) =>
+      prev.map((j) => (j.id === nextJob.id ? { ...j, status: 'publishing' } : j))
+    );
+    patchItem(nextJob.itemId, (prev) => ({ ...prev, isPublishing: true }));
+
+    void executeScheduledJob(nextJob)
+      .finally(() => {
+        if (mountedRef.current) {
+          patchItem(nextJob.itemId, (prev) => ({ ...prev, isPublishing: false }));
+          void refreshHistoryQuietly();
+          runNextScheduledJob();
+        }
+      });
+  };
+
+  const startSpamShieldBatch = (rawJobs: RawPublishJob[]) => {
+    if (rawJobs.length === 0 || batchRunningRef.current) return;
+
+    const scheduled = shuffleAndScheduleJobs(rawJobs, SPAM_SHIELD_WINDOW_MS);
+    batchCanceledRef.current = false;
+    batchRunningRef.current = true;
+    setBatchActive(true);
+    setNowTick(Date.now());
+    updateScheduledJobs(() => scheduled);
+
+    if (scheduled.length > 1) {
+      onNotify(
+        `Spam Shield scheduled ${scheduled.length} posts randomly over the next 10 minutes.`
+      );
+    }
+
+    runNextScheduledJob();
+  };
+
+  const handleCancelRemaining = () => {
+    batchCanceledRef.current = true;
+    if (dispatchTimerRef.current !== null) {
+      window.clearTimeout(dispatchTimerRef.current);
+      dispatchTimerRef.current = null;
+    }
+    const isCurrentlyPublishing = scheduledJobsRef.current.some((j) => j.status === 'publishing');
+    updateScheduledJobs((prev) =>
+      prev.map((j) => (j.status === 'waiting' ? { ...j, status: 'canceled' } : j))
+    );
+    if (!isCurrentlyPublishing) {
+      finishBatch();
+    } else {
+      onNotify('Stopping after the current post finishes...');
+    }
+  };
+
+  const handleDismissBatchSummary = () => {
+    if (batchActive) return;
+    updateScheduledJobs(() => []);
+  };
+
+  const buildJobsForItem = (item: QueuedVideoItem, onlyFailed = false): RawPublishJob[] => {
+    if (!item.objectKey || item.uploadState !== 'ready' || item.selectedPageIds.length === 0) {
+      return [];
+    }
     const donePageIds = new Set(
       item.results.filter((r) => r.status !== 'failed').map((r) => r.pageDocId)
     );
@@ -487,167 +908,41 @@ export function PostSection({
       item.results.filter((r) => r.status === 'failed').map((r) => r.pageDocId)
     );
 
-    const targetPages = item.selectedPageIds
-      .map((pid) => pageById.get(pid))
-      .filter((pg): pg is FbPage => Boolean(pg && pg.fbPageId))
-      .filter((pg) => {
-        if (onlyFailed) return failedPageIds.has(pg.id);
-        return !donePageIds.has(pg.id);
+    const jobs: RawPublishJob[] = [];
+    for (const pid of item.selectedPageIds) {
+      const pg = pageById.get(pid);
+      if (!pg || !pg.fbPageId) continue;
+      if (onlyFailed ? !failedPageIds.has(pg.id) : donePageIds.has(pg.id)) continue;
+      jobs.push({
+        itemId: item.id,
+        pageDocId: pg.id,
+        fbPageId: pg.fbPageId,
+        pageName: pg.name,
+        accountId: pg.accountId,
+        objectKey: item.objectKey,
+        fileName: item.file.name,
+        caption: item.caption,
+        videoState: publishMode,
       });
-
-    if (targetPages.length === 0) {
-      return { succeeded: 0, failed: 0 };
     }
-
-    patchItem(item.id, (prev) => ({ ...prev, isPublishing: true }));
-
-    let succeeded = 0;
-    let failed = 0;
-    const nextResultsMap = new Map<string, PagePublishResult>(
-      item.results.map((r) => [r.pageDocId, r])
-    );
-
-    for (const targetPage of targetPages) {
-      const parentAccount = accountById.get(targetPage.accountId);
-      const parentFbUserId = parentAccount?.fbUserId;
-      const storedSealed = parentFbUserId ? sealedTokens.get(parentFbUserId) : undefined;
-      const freshOverride = parentAccount ? freshTokensRef.current.get(parentAccount.id) : undefined;
-
-      try {
-        const res = await publishReelFromR2Url({
-          pageId: targetPage.fbPageId as string,
-          fbUserId: parentFbUserId,
-          sealedToken: freshOverride ? undefined : storedSealed,
-          ...(freshOverride ? { accessToken: freshOverride } : {}),
-          objectKey: item.objectKey,
-          description: item.caption,
-          videoState: publishMode,
-        });
-
-        if (freshOverride && res.sealedToken && parentAccount && parentFbUserId) {
-          await saveSealedToken({
-            userId,
-            accountId: parentAccount.id,
-            fbUserId: parentFbUserId,
-            sealedToken: res.sealedToken,
-            tokenHint: res.tokenHint ?? undefined,
-          });
-          await updateFbAccountStatus(userId, parentAccount.id, 'connected');
-          freshTokensRef.current.delete(parentAccount.id);
-          void onReload();
-        }
-
-        const status: ReelPostStatus = publishMode === 'DRAFT' ? 'draft' : 'published';
-        nextResultsMap.set(targetPage.id, {
-          pageDocId: targetPage.id,
-          fbPageId: targetPage.fbPageId as string,
-          pageName: res.pageName || targetPage.name,
-          status,
-          videoId: res.videoId,
-          permalinkUrl: res.permalinkUrl,
-        });
-        succeeded += 1;
-
-        await recordReelPost(userId, {
-          accountId: targetPage.accountId,
-          pageDocId: targetPage.id,
-          fbPageId: targetPage.fbPageId as string,
-          pageName: res.pageName || targetPage.name,
-          videoId: res.videoId,
-          caption: item.caption,
-          fileName: item.file.name,
-          permalinkUrl: res.permalinkUrl,
-          status,
-        }).catch(() => {});
-      } catch (err) {
-        const message =
-          err instanceof Error ? err.message : 'Publishing failed. Please retry.';
-        const isTokenIssue = err instanceof MetaTokenError && err.tokenIssue;
-        if (isTokenIssue && parentAccount) {
-          setTokenPromptAccountId(parentAccount.id);
-          setTokenPromptMessage(
-            `${parentAccount.name}: ${message}`
-          );
-          try {
-            await updateFbAccountStatus(userId, parentAccount.id, 'token_expiring');
-          } catch {
-            // Keep UI responsive
-          }
-        }
-
-        nextResultsMap.set(targetPage.id, {
-          pageDocId: targetPage.id,
-          fbPageId: targetPage.fbPageId as string,
-          pageName: targetPage.name,
-          status: 'failed',
-          errorMessage: message,
-        });
-        failed += 1;
-
-        await recordReelPost(userId, {
-          accountId: targetPage.accountId,
-          pageDocId: targetPage.id,
-          fbPageId: targetPage.fbPageId as string,
-          pageName: targetPage.name,
-          caption: item.caption,
-          fileName: item.file.name,
-          status: 'failed',
-          errorMessage: message,
-        }).catch(() => {});
-      }
-
-      patchItem(item.id, (prev) => ({
-        ...prev,
-        results: Array.from(nextResultsMap.values()),
-      }));
-    }
-
-    patchItem(item.id, (prev) => ({
-      ...prev,
-      isPublishing: false,
-      results: Array.from(nextResultsMap.values()),
-    }));
-
-    return { succeeded, failed };
+    return jobs;
   };
 
-  const handlePublishAll = async () => {
-    const candidates = queueRef.current.filter((item) => {
-      if (item.uploadState !== 'ready' || !item.objectKey || item.isPublishing) return false;
-      if (item.selectedPageIds.length === 0) return false;
-      const doneIds = new Set(
-        item.results.filter((r) => r.status !== 'failed').map((r) => r.pageDocId)
-      );
-      return item.selectedPageIds.some((pid) => !doneIds.has(pid));
-    });
+  const handlePublishSingleItem = (item: QueuedVideoItem, onlyFailed = false) => {
+    if (batchRunningRef.current) return;
+    const jobs = buildJobsForItem(item, onlyFailed);
+    if (jobs.length === 0) return;
+    startSpamShieldBatch(jobs);
+  };
 
-    if (candidates.length === 0) return;
-
-    setPublishingAll(true);
-    let totalSuccess = 0;
-    let totalFailed = 0;
-
-    try {
-      for (const item of candidates) {
-        const res = await publishSingleItem(item, false);
-        totalSuccess += res.succeeded;
-        totalFailed += res.failed;
-      }
-      await refreshHistoryQuietly();
-      if (totalFailed === 0 && totalSuccess > 0) {
-        onNotify(
-          publishMode === 'DRAFT'
-            ? `Saved ${totalSuccess} Reel draft(s) to Facebook.`
-            : `Published ${totalSuccess} Reel(s) to Facebook.`
-        );
-      } else if (totalSuccess > 0 && totalFailed > 0) {
-        onNotify(`Finished: ${totalSuccess} succeeded, ${totalFailed} failed.`);
-      } else if (totalFailed > 0) {
-        onNotify(`${totalFailed} post(s) failed. Check errors on each card.`);
-      }
-    } finally {
-      setPublishingAll(false);
+  const handlePublishAll = () => {
+    if (batchRunningRef.current) return;
+    const allJobs: RawPublishJob[] = [];
+    for (const item of queueRef.current) {
+      allJobs.push(...buildJobsForItem(item, false));
     }
+    if (allJobs.length === 0) return;
+    startSpamShieldBatch(allJobs);
   };
 
   const handleClearCompleted = () => {
@@ -659,7 +954,7 @@ export function PostSection({
           item.selectedPageIds.every((pid) =>
             item.results.some((r) => r.pageDocId === pid && r.status !== 'failed')
           );
-        if (allDone && !item.isPublishing) {
+        if (allDone && !item.isPublishing && !isItemLockedByShield(item.id)) {
           URL.revokeObjectURL(item.previewUrl);
         } else {
           keep.push(item);
@@ -680,7 +975,11 @@ export function PostSection({
       setTokenInput('');
       setTokenPromptAccountId(null);
       setTokenPromptMessage('');
-      onNotify('Token ready for retry. Click Publish / Retry to save & sync it permanently.');
+      onNotify(
+        batchActive
+          ? 'Token ready. Remaining scheduled posts for this account will use it.'
+          : 'Token ready for retry. Click Publish / Retry to save & sync it permanently.'
+      );
     } finally {
       setSavingToken(false);
     }
@@ -745,11 +1044,34 @@ export function PostSection({
     };
   }, [queue]);
 
+  const batchStats = useMemo(() => {
+    const total = scheduledJobs.length;
+    const done = scheduledJobs.filter((j) => j.status === 'done').length;
+    const failed = scheduledJobs.filter((j) => j.status === 'failed').length;
+    const canceled = scheduledJobs.filter((j) => j.status === 'canceled').length;
+    const waiting = scheduledJobs.filter((j) => j.status === 'waiting');
+    const publishing = scheduledJobs.find((j) => j.status === 'publishing') ?? null;
+    const nextWaiting = waiting[0] ?? null;
+    const settled = done + failed + canceled;
+    return { total, done, failed, canceled, waitingCount: waiting.length, publishing, nextWaiting, settled };
+  }, [scheduledJobs]);
+
+  const activeJobsByItemId = useMemo(() => {
+    const map = new Map<string, ScheduledPostJob[]>();
+    for (const job of scheduledJobs) {
+      if (job.status !== 'waiting' && job.status !== 'publishing') continue;
+      const list = map.get(job.itemId);
+      if (list) list.push(job);
+      else map.set(job.itemId, [job]);
+    }
+    return map;
+  }, [scheduledJobs]);
+
   const pickerItem = pickerItemId
     ? queue.find((item) => item.id === pickerItemId) ?? null
     : null;
 
-  const isAnyPublishing = publishingAll || queue.some((item) => item.isPublishing);
+  const isAnyPublishing = batchActive || queue.some((item) => item.isPublishing);
   const tokenPromptAccount = tokenPromptAccountId
     ? accountById.get(tokenPromptAccountId) ?? null
     : null;
@@ -759,11 +1081,20 @@ export function PostSection({
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3">
         <div>
-          <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-[#0B1220]">
-            Post
-          </h1>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-[#0B1220]">
+              Post
+            </h1>
+            <span
+              title="Always enabled: posts are shuffled randomly and sent 1-by-1 over 10 minutes."
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[#15803D]/25 bg-[#F0FDF4] text-[11px] font-semibold text-[#15803D] whitespace-nowrap"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Spam Shield · Always on</span>
+            </span>
+          </div>
           <p className="mt-1 text-sm text-[#526075]">
-            Upload Reels in bulk, write captions, choose target Pages, and publish in one pass.
+            Upload Reels in bulk, choose Pages, and publish 1-by-1 at random times within 10 minutes.
           </p>
         </div>
 
@@ -940,6 +1271,119 @@ export function PostSection({
             </div>
           )}
 
+          {/* Always-on Spam Shield Queue Banner */}
+          {batchStats.total > 0 && (
+            <div
+              className={`rounded-xl border p-4 space-y-2.5 ${
+                batchActive
+                  ? 'border-[#1D4ED8]/30 bg-[#EFF6FF]/65'
+                  : batchStats.failed > 0
+                  ? 'border-[#F59E0B]/35 bg-[#FFFBEB]'
+                  : batchStats.canceled > 0
+                  ? 'border-[#CBD5E1] bg-[#F8FAFC]'
+                  : 'border-[#15803D]/25 bg-[#F0FDF4]'
+              }`}
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <ShieldCheck
+                      className={`w-4 h-4 shrink-0 ${
+                        batchActive
+                          ? 'text-[#1D4ED8]'
+                          : batchStats.failed > 0
+                          ? 'text-[#B45309]'
+                          : batchStats.canceled > 0
+                          ? 'text-[#526075]'
+                          : 'text-[#15803D]'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span className="text-xs font-semibold text-[#0B1220]">
+                      {batchActive
+                        ? 'Spam Shield Queue Active'
+                        : batchStats.canceled > 0
+                        ? 'Spam Shield Batch Canceled'
+                        : 'Spam Shield Batch Complete'}
+                    </span>
+                    <span className="text-xs font-mono text-[#526075] tabular-nums">
+                      {batchStats.done} / {batchStats.total} posted
+                      {batchStats.failed > 0 ? ` · ${batchStats.failed} failed` : ''}
+                      {batchStats.canceled > 0 ? ` · ${batchStats.canceled} stopped` : ''}
+                    </span>
+                  </div>
+
+                  {batchActive ? (
+                    <p className="text-xs text-[#334155]">
+                      {batchStats.publishing ? (
+                        <span className="inline-flex items-center gap-1.5 font-medium text-[#1D4ED8]">
+                          <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                          <span>Posting to {batchStats.publishing.pageName}...</span>
+                        </span>
+                      ) : batchStats.nextWaiting ? (
+                        <span className="inline-flex flex-wrap items-center gap-x-1.5">
+                          <span>Next:</span>
+                          <span className="font-semibold text-[#0B1220]">
+                            {batchStats.nextWaiting.pageName}
+                          </span>
+                          <span className="font-mono text-[#1D4ED8] font-medium tabular-nums">
+                            in {formatCountdown(batchStats.nextWaiting.scheduledAt - nowTick)}
+                          </span>
+                          <span className="text-[#64748B] font-mono tabular-nums">
+                            ({formatClockTime(batchStats.nextWaiting.scheduledAt)})
+                          </span>
+                        </span>
+                      ) : (
+                        <span>Finishing up...</span>
+                      )}
+                      <span className="block sm:inline sm:ml-2 text-[#64748B]">
+                        Keep this tab open until all scheduled posts finish.
+                      </span>
+                    </p>
+                  ) : (
+                    <p className="text-xs text-[#526075]">
+                      Posts were shuffled and dispatched 1-by-1. Spam Shield remains always on for every future publish.
+                    </p>
+                  )}
+                </div>
+
+                {batchActive && batchStats.waitingCount > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPendingConfirm({
+                        kind: 'cancel_batch',
+                        waitingCount: batchStats.waitingCount,
+                      })
+                    }
+                    className="min-h-[34px] px-3 rounded-lg border border-[#B91C1C]/30 bg-white hover:bg-[#FEF2F2] text-xs font-semibold text-[#B91C1C] transition-colors shrink-0 whitespace-nowrap"
+                  >
+                    Cancel remaining ({batchStats.waitingCount})
+                  </button>
+                ) : !batchActive ? (
+                  <button
+                    type="button"
+                    onClick={handleDismissBatchSummary}
+                    className="text-xs font-medium text-[#526075] hover:text-[#0B1220] shrink-0"
+                  >
+                    Dismiss
+                  </button>
+                ) : null}
+              </div>
+
+              <div className="h-1.5 w-full rounded-full bg-white/80 overflow-hidden border border-[#0B1220]/5">
+                <div
+                  className={`h-full transition-all duration-300 ${
+                    batchActive ? 'bg-[#1D4ED8]' : batchStats.failed > 0 ? 'bg-[#F59E0B]' : 'bg-[#15803D]'
+                  }`}
+                  style={{
+                    width: `${Math.min(100, Math.round((batchStats.settled / batchStats.total) * 100))}%`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
           {/* Post Queue List */}
           {queue.length > 0 && (
             <div className="space-y-3">
@@ -948,6 +1392,8 @@ export function PostSection({
                   .map((pid) => pageById.get(pid))
                   .filter((pg): pg is FbPage => Boolean(pg));
 
+                const itemActiveJobs = activeJobsByItemId.get(item.id) ?? [];
+                const itemLocked = item.isPublishing || itemActiveJobs.length > 0;
                 const doneIds = new Set(
                   item.results.filter((r) => r.status !== 'failed').map((r) => r.pageDocId)
                 );
@@ -960,8 +1406,8 @@ export function PostSection({
                   Boolean(item.objectKey) &&
                   selectedPages.length > 0 &&
                   !allSelectedDone &&
-                  !item.isPublishing &&
-                  !publishingAll;
+                  !itemLocked &&
+                  !batchActive;
 
                 const pageButtonLabel =
                   selectedPages.length === 0
@@ -1029,10 +1475,16 @@ export function PostSection({
                                   </span>
                                 </span>
                               )}
-                              {item.uploadState === 'ready' && !allSelectedDone && (
+                              {item.uploadState === 'ready' && !allSelectedDone && itemActiveJobs.length === 0 && (
                                 <span className="inline-flex items-center gap-1 font-medium text-[#15803D]">
                                   <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
                                   <span>Uploaded</span>
+                                </span>
+                              )}
+                              {itemActiveJobs.length > 0 && (
+                                <span className="inline-flex items-center gap-1 font-medium text-[#1D4ED8] tabular-nums">
+                                  <Clock className="w-3 h-3" aria-hidden="true" />
+                                  <span>{itemActiveJobs.length} scheduled</span>
                                 </span>
                               )}
                               {allSelectedDone && (
@@ -1054,8 +1506,14 @@ export function PostSection({
 
                           <button
                             type="button"
-                            disabled={item.isPublishing}
-                            onClick={() => handleRemoveItem(item.id)}
+                            disabled={itemLocked}
+                            onClick={() =>
+                              setPendingConfirm({
+                                kind: 'remove_video',
+                                itemId: item.id,
+                                fileName: item.file.name,
+                              })
+                            }
                             aria-label={`Remove ${item.file.name}`}
                             className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-[#94A3B8] hover:text-[#B91C1C] hover:bg-[#FEF2F2] transition-colors shrink-0 disabled:opacity-40"
                           >
@@ -1093,7 +1551,7 @@ export function PostSection({
                             rows={2}
                             maxLength={2200}
                             value={item.caption}
-                            disabled={item.isPublishing}
+                            disabled={itemLocked}
                             onChange={(e) =>
                               patchItem(item.id, (prev) => ({
                                 ...prev,
@@ -1107,7 +1565,7 @@ export function PostSection({
                             <span className="font-mono tabular-nums">
                               {item.caption.length} / 2200
                             </span>
-                            {queue.length > 1 && item.caption.trim().length > 0 && (
+                            {queue.length > 1 && item.caption.trim().length > 0 && !batchActive && (
                               <button
                                 type="button"
                                 onClick={() => handleApplyCaptionToAll(item.caption)}
@@ -1124,7 +1582,7 @@ export function PostSection({
                         <div className="pt-2 border-t border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2.5">
                           <button
                             type="button"
-                            disabled={item.isPublishing}
+                            disabled={itemLocked}
                             onClick={() => setPickerItemId(item.id)}
                             className={`min-h-[38px] px-3.5 rounded-lg border text-xs font-medium inline-flex items-center gap-2 transition-colors max-w-full disabled:opacity-60 ${
                               selectedPages.length > 0
@@ -1132,7 +1590,14 @@ export function PostSection({
                                 : 'border-[#CBD5E1] bg-white text-[#526075] hover:border-[#1D4ED8] hover:text-[#0B1220]'
                             }`}
                           >
-                            {selectedPages.length > 0 ? (
+                            {selectedPages.length === 1 ? (
+                              <PageAvatar
+                                name={selectedPages[0].name}
+                                fbPageId={selectedPages[0].fbPageId}
+                                size="sm"
+                                className="!w-5 !h-5 !text-[9px]"
+                              />
+                            ) : selectedPages.length > 1 ? (
                               <span
                                 className="w-2 h-2 rounded-full bg-[#15803D] shrink-0"
                                 aria-hidden="true"
@@ -1145,13 +1610,10 @@ export function PostSection({
                           </button>
 
                           <div className="flex items-center gap-2 shrink-0">
-                            {failedResults.length > 0 && !item.isPublishing && (
+                            {failedResults.length > 0 && !itemLocked && !batchActive && (
                               <button
                                 type="button"
-                                onClick={async () => {
-                                  await publishSingleItem(item, true);
-                                  await refreshHistoryQuietly();
-                                }}
+                                onClick={() => handlePublishSingleItem(item, true)}
                                 className="min-h-[38px] px-3 rounded-lg border border-[#B91C1C]/30 bg-white hover:bg-[#FEF2F2] text-xs font-semibold text-[#B91C1C] inline-flex items-center gap-1.5 transition-colors"
                               >
                                 <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
@@ -1162,20 +1624,10 @@ export function PostSection({
                             <button
                               type="button"
                               disabled={!canPublishSingle}
-                              onClick={async () => {
-                                const res = await publishSingleItem(item, false);
-                                await refreshHistoryQuietly();
-                                if (res.succeeded > 0 && res.failed === 0) {
-                                  onNotify(
-                                    publishMode === 'DRAFT'
-                                      ? `Saved ${res.succeeded} draft(s) for ${item.file.name}.`
-                                      : `Published ${item.file.name} to ${res.succeeded} Page(s).`
-                                  );
-                                }
-                              }}
+                              onClick={() => handlePublishSingleItem(item, false)}
                               className={`min-h-[38px] px-3.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
-                                item.isPublishing
-                                  ? 'bg-[#1D4ED8] text-white opacity-80'
+                                item.isPublishing || itemActiveJobs.length > 0
+                                  ? 'bg-[#1D4ED8] text-white opacity-85'
                                   : canPublishSingle
                                   ? 'bg-[#0B1220] hover:bg-[#1D4ED8] text-white'
                                   : 'bg-[#F1F5F9] text-[#94A3B8] cursor-not-allowed'
@@ -1185,6 +1637,11 @@ export function PostSection({
                                 <>
                                   <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
                                   <span>Publishing...</span>
+                                </>
+                              ) : itemActiveJobs.length > 0 ? (
+                                <>
+                                  <Clock className="w-3.5 h-3.5" aria-hidden="true" />
+                                  <span>Scheduled ({itemActiveJobs.length})</span>
                                 </>
                               ) : allSelectedDone ? (
                                 <>
@@ -1202,6 +1659,32 @@ export function PostSection({
                             </button>
                           </div>
                         </div>
+
+                        {/* Active Spam Shield scheduled countdown lines */}
+                        {itemActiveJobs.length > 0 && (
+                          <div className="space-y-1.5 pt-1">
+                            {itemActiveJobs.map((job) => (
+                              <div
+                                key={job.id}
+                                className="rounded-lg px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2 bg-[#EFF6FF] text-[#1E3A8A] border border-[#1D4ED8]/20"
+                              >
+                                <div className="min-w-0 inline-flex items-center gap-1.5">
+                                  {job.status === 'publishing' ? (
+                                    <Loader2 className="w-3 h-3 animate-spin shrink-0 text-[#1D4ED8]" aria-hidden="true" />
+                                  ) : (
+                                    <Clock className="w-3 h-3 shrink-0 text-[#1D4ED8]" aria-hidden="true" />
+                                  )}
+                                  <span className="font-semibold truncate">{job.pageName}</span>
+                                </div>
+                                <span className="font-mono text-[11px] tabular-nums shrink-0">
+                                  {job.status === 'publishing'
+                                    ? 'Publishing now...'
+                                    : `Scheduled · ${formatCountdown(job.scheduledAt - nowTick)} (${formatClockTime(job.scheduledAt)})`}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
 
                         {/* Per-page publish result lines */}
                         {item.results.length > 0 && (
@@ -1325,7 +1808,13 @@ export function PostSection({
                   <button
                     type="button"
                     disabled={deletingId === item.id}
-                    onClick={() => void handleDeleteHistory(item.id)}
+                    onClick={() =>
+                      setPendingConfirm({
+                        kind: 'delete_history',
+                        postId: item.id,
+                        pageName: item.pageName,
+                      })
+                    }
                     aria-label={`Delete log for ${item.pageName}`}
                     className="text-[#94A3B8] hover:text-[#B91C1C] transition-colors disabled:opacity-50"
                   >
@@ -1360,11 +1849,20 @@ export function PostSection({
                   · {queueStats.unassigned} need Page
                 </span>
               )}
+              <span className="inline-flex items-center gap-1 text-[#15803D] font-medium">
+                <ShieldCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>10m random</span>
+              </span>
               {queueStats.completedItems > 0 && (
                 <button
                   type="button"
                   disabled={isAnyPublishing}
-                  onClick={handleClearCompleted}
+                  onClick={() =>
+                    setPendingConfirm({
+                      kind: 'clear_done',
+                      count: queueStats.completedItems,
+                    })
+                  }
                   className="text-[#1D4ED8] font-medium hover:underline disabled:opacity-50"
                 >
                   Clear done ({queueStats.completedItems})
@@ -1395,13 +1893,15 @@ export function PostSection({
               <button
                 type="button"
                 disabled={isAnyPublishing || queueStats.readyTargets === 0}
-                onClick={() => void handlePublishAll()}
+                onClick={handlePublishAll}
                 className="min-h-[40px] px-5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:bg-[#94A3B8] text-xs sm:text-sm font-semibold text-white inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
               >
-                {publishingAll ? (
+                {batchActive ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                    <span>Publishing...</span>
+                    <span className="tabular-nums">
+                      Shield Running ({batchStats.done}/{batchStats.total})
+                    </span>
                   </>
                 ) : (
                   <>
@@ -1469,6 +1969,64 @@ export function PostSection({
           </div>,
           document.body
         )}
+
+      <ConfirmDialog
+        open={Boolean(pendingConfirm)}
+        title={
+          pendingConfirm?.kind === 'remove_video'
+            ? 'Remove video from queue?'
+            : pendingConfirm?.kind === 'delete_history'
+            ? 'Delete post log?'
+            : pendingConfirm?.kind === 'cancel_batch'
+            ? 'Cancel remaining posts?'
+            : pendingConfirm?.kind === 'clear_done'
+            ? 'Clear completed videos?'
+            : 'Confirm'
+        }
+        description={
+          pendingConfirm?.kind === 'remove_video'
+            ? `"${pendingConfirm.fileName}" will be removed from the queue. If it has not been published yet, its temporary upload will also be deleted.`
+            : pendingConfirm?.kind === 'delete_history'
+            ? `This removes the log entry for "${pendingConfirm.pageName}" from Recent Posts. It does not delete the Reel from Facebook.`
+            : pendingConfirm?.kind === 'cancel_batch'
+            ? `${pendingConfirm.waitingCount} waiting post(s) in this batch will be stopped. Spam Shield remains always on for future publishes.`
+            : pendingConfirm?.kind === 'clear_done'
+            ? `Remove ${pendingConfirm.count} completed video card(s) from your current queue?`
+            : ''
+        }
+        confirmLabel={
+          pendingConfirm?.kind === 'remove_video'
+            ? 'Remove video'
+            : pendingConfirm?.kind === 'delete_history'
+            ? 'Delete log'
+            : pendingConfirm?.kind === 'cancel_batch'
+            ? 'Cancel remaining'
+            : 'Clear done'
+        }
+        tone={pendingConfirm?.kind === 'cancel_batch' ? 'warning' : 'danger'}
+        busy={
+          pendingConfirm?.kind === 'delete_history'
+            ? deletingId === pendingConfirm.postId
+            : false
+        }
+        onCancel={() => setPendingConfirm(null)}
+        onConfirm={() => {
+          if (!pendingConfirm) return;
+          const target = pendingConfirm;
+          if (target.kind === 'remove_video') {
+            handleRemoveItem(target.itemId);
+            setPendingConfirm(null);
+          } else if (target.kind === 'delete_history') {
+            void handleDeleteHistory(target.postId).finally(() => setPendingConfirm(null));
+          } else if (target.kind === 'cancel_batch') {
+            handleCancelRemaining();
+            setPendingConfirm(null);
+          } else if (target.kind === 'clear_done') {
+            handleClearCompleted();
+            setPendingConfirm(null);
+          }
+        }}
+      />
     </div>
   );
 }

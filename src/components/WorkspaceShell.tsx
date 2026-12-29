@@ -3,6 +3,7 @@ import { signOut, type User } from 'firebase/auth';
 import {
   BarChart3,
   Check,
+  Layers,
   Link2,
   LogOut,
   Menu,
@@ -20,10 +21,11 @@ import {
   type FbPage,
 } from '../workspaceApi';
 import { PostSection } from './workspace/PostSection';
+import { PagesSection } from './workspace/PagesSection';
 import { AccountsSection } from './workspace/AccountsSection';
 import { AnalyticsSection } from './workspace/AnalyticsSection';
 
-export type WorkspaceTab = 'post' | 'accounts' | 'analytics';
+export type WorkspaceTab = 'post' | 'pages' | 'accounts' | 'analytics';
 
 interface WorkspaceShellProps {
   user: User;
@@ -35,6 +37,7 @@ interface WorkspaceShellProps {
 
 const NAV_ITEMS: { id: WorkspaceTab; label: string; icon: typeof Send }[] = [
   { id: 'post', label: 'Post', icon: Send },
+  { id: 'pages', label: 'Pages', icon: Layers },
   { id: 'accounts', label: 'Accounts', icon: Link2 },
   { id: 'analytics', label: 'Analytics', icon: BarChart3 },
 ];
@@ -371,6 +374,17 @@ export function WorkspaceShell({
               readyTokenHints={readyTokenHints}
               onOpenAccounts={() => setTab('accounts')}
               onReload={(msg) => loadWorkspace(true, msg)}
+              onNotify={(msg) => showToast(msg)}
+            />
+          ) : tab === 'pages' ? (
+            <PagesSection
+              userId={user.uid}
+              accounts={accounts}
+              pages={pages}
+              sealedTokens={sealedTokens}
+              readyTokenHints={readyTokenHints}
+              onPagesUpdated={setPages}
+              onOpenAccounts={() => setTab('accounts')}
               onNotify={(msg) => showToast(msg)}
             />
           ) : tab === 'accounts' ? (

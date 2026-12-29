@@ -115,7 +115,7 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'id', 'ownerId', 'accountId', 'name', 'handle', 'fbPageId', 'category', 'status',
+          'id', 'ownerId', 'accountId', 'name', 'handle', 'fbPageId', 'category', 'status', 'tags',
           'followers', 'reach30d', 'views30d', 'engagementRate', 'reelsCount',
           'lastSyncedAt', 'createdAt', 'updatedAt'
         ])
@@ -127,6 +127,11 @@ service cloud.firestore {
         && (!('fbPageId' in data) || (data.fbPageId is string && data.fbPageId.size() <= 120))
         && data.category is string && data.category.size() >= 1 && data.category.size() <= 60
         && data.status is string && data.status in ['active', 'paused', 'restricted']
+        && (!('tags' in data) || (
+          data.tags is list
+          && data.tags.size() <= 10
+          && (data.tags.size() == 0 || (data.tags[0] is string && data.tags[0].size() >= 1 && data.tags[0].size() <= 28))
+        ))
         && data.followers is number && data.followers >= 0 && data.followers <= 1000000000
         && data.reach30d is number && data.reach30d >= 0 && data.reach30d <= 10000000000
         && data.views30d is number && data.views30d >= 0 && data.views30d <= 10000000000
@@ -291,7 +296,7 @@ service cloud.firestore {
           && incoming().id == existing().id
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'handle', 'fbPageId', 'category', 'status',
+            'name', 'handle', 'fbPageId', 'category', 'status', 'tags',
             'followers', 'reach30d', 'views30d', 'engagementRate', 'reelsCount',
             'lastSyncedAt', 'updatedAt'
           ]);

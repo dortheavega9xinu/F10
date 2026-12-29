@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Search, X } from 'lucide-react';
+import { PageAvatar } from '../ui/PageAvatar';
 import type { FbAccount, FbPage } from '../../workspaceApi';
 
 interface PagePickerModalProps {
@@ -47,17 +48,14 @@ export function PagePickerModal({
   onSave,
 }: PagePickerModalProps) {
   const [query, setQuery] = useState('');
+  const [activeTag, setActiveTag] = useState<string>('__all__');
   const [selected, setSelected] = useState<Set<string>>(() => new Set(initialSelectedIds));
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
     setSelected(new Set(initialSelectedIds));
     setQuery('');
-    const t = window.setTimeout(() => {
-      searchInputRef.current?.focus();
-    }, 30);
-    return () => window.clearTimeout(t);
+    setActiveTag('__all__');
   }, [open, initialSelectedIds]);
 
   useEffect(() => {
@@ -72,19 +70,41 @@ export function PagePickerModal({
     return () => window.removeEventListener('keydown', handleKey);
   }, [open, onClose]);
 
+  const availableTags = useMemo(() => {
+    const counts = new Map<string, { label: string; count: number }>();
+    for (const pg of pages) {
+      for (const tag of pg.tags ?? []) {
+        const key = tag.toLowerCase();
+        const existing = counts.get(key);
+        if (existing) existing.count += 1;
+        else counts.set(key, { label: tag, count: 1 });
+      }
+    }
+    return Array.from(counts.entries())
+      .map(([key, val]) => ({ key, label: val.label, count: val.count }))
+      .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+  }, [pages]);
+
   const filteredPages = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return pages;
     return pages.filter((pg) => {
+      if (
+        activeTag !== '__all__' &&
+        !(pg.tags ?? []).some((t) => t.toLowerCase() === activeTag)
+      ) {
+        return false;
+      }
+      if (!q) return true;
       const parentName = accountById.get(pg.accountId)?.name ?? '';
       return (
         pg.name.toLowerCase().includes(q) ||
         (pg.handle ?? '').toLowerCase().includes(q) ||
         (pg.fbPageId ?? '').toLowerCase().includes(q) ||
-        parentName.toLowerCase().includes(q)
+        parentName.toLowerCase().includes(q) ||
+        (pg.tags ?? []).some((t) => t.toLowerCase().includes(q))
       );
     });
-  }, [pages, query, accountById]);
+  }, [pages, query, activeTag, accountById]);
 
   const togglePage = (pageId: string) => {
     setSelected((prev) => {
@@ -151,14 +171,42 @@ export function PagePickerModal({
               aria-hidden="true"
             />
             <input
-              ref={searchInputRef}
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search page name, handle, account, or ID..."
+              placeholder="Search page name, handle, account, or tag..."
               className="w-full h-10 rounded-lg border border-[#DCE3EC] bg-white pl-9 pr-3 text-sm text-[#0B1220] placeholder:text-[#94A3B8] focus:border-[#1D4ED8] focus:outline-none"
             />
           </div>
+          {availableTags.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setActiveTag('__all__')}
+                className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  activeTag === '__all__'
+                    ? 'bg-[#0B1220] text-white'
+                    : 'bg-white border border-[#DCE3EC] text-[#526075] hover:text-[#0B1220]'
+                }`}
+              >
+                All
+              </button>
+              {availableTags.map((tag) => (
+                <button
+                  key={tag.key}
+                  type="button"
+                  onClick={() => setActiveTag(tag.key)}
+                  className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                    activeTag === tag.key
+                      ? 'bg-[#1D4ED8] text-white'
+                      : 'bg-[#EFF6FF] text-[#1E40AF] hover:bg-[#DBEAFE]'
+                  }`}
+                >
+                  {tag.label} ({tag.count})
+                </button>
+              ))}
+            </div>
+          )}
           <div className="flex items-center justify-between text-xs">
             <span className="text-[#64748B] tabular-nums">
               {selected.size} selected
@@ -219,6 +267,8 @@ export function PagePickerModal({
                     {isChecked && <Check className="w-3 h-3 stroke-[3]" />}
                   </span>
 
+                  <PageAvatar name={pg.name} fbPageId={pg.fbPageId} size="sm" />
+
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 min-w-0">
                       <StatusDot status={pg.status} />
@@ -226,12 +276,20 @@ export function PagePickerModal({
                         {pg.name}
                       </span>
                     </div>
-                    <div className="mt-0.5 flex items-center gap-2 text-[11px] text-[#64748B] truncate">
+                    <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[#64748B]">
                       <span>{parent?.name ?? 'Account'}</span>
                       {pg.handle && <span className="truncate">{pg.handle}</span>}
                       <span className="font-mono tabular-nums">
                         {formatCompact(pg.followers)}
                       </span>
+                      {(pg.tags ?? []).map((tag) => (
+                        <span
+                          key={tag}
+                          className="px-1.5 py-0 rounded bg-[#EFF6FF] text-[10px] font-medium text-[#1E40AF]"
+                        >
+                          {tag}
+                        </span>
+                      ))}
                     </div>
                   </div>
 

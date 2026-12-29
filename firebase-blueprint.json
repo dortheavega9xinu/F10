@@ -124,6 +124,10 @@
         "fbPageId": { "type": "string", "maxLength": 120 },
         "category": { "type": "string", "minLength": 1, "maxLength": 60 },
         "status": { "type": "string", "enum": ["active", "paused", "restricted"] },
+        "tags": {
+          "type": "array",
+          "description": "Up to 10 short organizational tags assigned by the user (1-28 chars each)."
+        },
         "followers": { "type": "number" },
         "reach30d": { "type": "number" },
         "views30d": { "type": "number" },
