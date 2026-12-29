@@ -267,7 +267,7 @@ export function PagePickerModal({
                     {isChecked && <Check className="w-3 h-3 stroke-[3]" />}
                   </span>
 
-                  <PageAvatar name={pg.name} fbPageId={pg.fbPageId} size="sm" />
+                  <PageAvatar name={pg.name} pictureUrl={pg.pictureUrl} size="sm" />
 
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 min-w-0">
@@ -316,24 +316,13 @@ export function PagePickerModal({
             Cancel
           </button>
 
-          <div className="flex items-center gap-2">
-            {showApplyToAll && (
-              <button
-                type="button"
-                onClick={() => onSave(Array.from(selected), true)}
-                className="min-h-[38px] px-3.5 rounded-lg border border-[#1D4ED8]/30 bg-white text-xs font-semibold text-[#1D4ED8] hover:bg-[#EFF6FF] transition-colors whitespace-nowrap"
-              >
-                Apply to all posts
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => onSave(Array.from(selected), false)}
-              className="min-h-[38px] px-4 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-xs font-semibold text-white transition-colors whitespace-nowrap"
-            >
-              Done{selected.size > 0 ? ` (${selected.size})` : ''}
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => onSave(Array.from(selected), false)}
+            className="min-h-[38px] px-4 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-xs font-semibold text-white transition-colors whitespace-nowrap"
+          >
+            Done{selected.size > 0 ? ` (${selected.size})` : ''}
+          </button>
         </div>
       </div>
     </div>,

@@ -671,7 +671,7 @@ export function AccountsSection({
                               <tr key={pg.id}>
                                 <td className="py-2.5 pr-4 whitespace-nowrap">
                                   <div className="flex items-center gap-2.5">
-                                    <PageAvatar name={pg.name} fbPageId={pg.fbPageId} size="sm" />
+                                    <PageAvatar name={pg.name} pictureUrl={pg.pictureUrl} size="sm" />
                                     <div className="min-w-0">
                                       <span className="font-semibold text-[#0B1220]">
                                         {pg.name}

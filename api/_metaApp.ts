@@ -382,6 +382,7 @@ interface GraphAccountItem {
   followers_count?: number;
   is_published?: boolean;
   access_token?: string;
+  picture?: { data?: { url?: string } };
 }
 
 interface ReelUploadSession {
@@ -752,7 +753,7 @@ export function createMetaApiApp(): express.Express {
         | { ok: true; data: AccountsPageResponse }
         | { ok: false; status: number; message: string; code?: number } =
         await fetchGraphJson<AccountsPageResponse>(
-          `/me/accounts?fields=id,name,category,username,fan_count,followers_count,is_published,access_token&limit=100${cursorQuery}`,
+          `/me/accounts?fields=id,name,category,username,fan_count,followers_count,is_published,access_token,picture.type(normal){url}&limit=100${cursorQuery}`,
           accessToken
         );
 
@@ -815,10 +816,19 @@ export function createMetaApiApp(): express.Express {
           if (metrics.insightsWarning) missingInsightsCount += 1;
         }
 
+        const rawPic = item.picture?.data?.url;
+        const pictureUrl =
+          typeof rawPic === 'string' &&
+          rawPic.startsWith('https://') &&
+          rawPic.length <= 1000
+            ? rawPic
+            : undefined;
+
         return {
           fbPageId: String(item.id),
           name: String(item.name).slice(0, 120),
           handle: item.username ? `@${String(item.username).replace(/^@/, '')}` : '',
+          ...(pictureUrl ? { pictureUrl } : {}),
           category: String(item.category ?? 'General').slice(0, 60),
           status: item.is_published === false ? ('paused' as const) : ('active' as const),
           followers,

@@ -620,7 +620,7 @@ export function PagesSection({
 
                         <PageAvatar
                           name={pg.name}
-                          fbPageId={pg.fbPageId}
+                          pictureUrl={pg.pictureUrl}
                           size="md"
                           className="mt-0.5"
                         />

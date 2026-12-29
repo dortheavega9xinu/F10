@@ -39,6 +39,7 @@ export interface FbPage {
   name: string;
   handle?: string;
   fbPageId?: string;
+  pictureUrl?: string;
   category: string;
   status: FbPageStatus;
   tags: string[];
@@ -76,6 +77,7 @@ export interface SyncedMetaPage {
   fbPageId: string;
   name: string;
   handle: string;
+  pictureUrl?: string;
   category: string;
   status: FbPageStatus;
   followers: number;
@@ -149,6 +151,7 @@ interface MetaGraphPageItem {
   followers_count?: number;
   is_published?: boolean;
   access_token?: string;
+  picture?: { data?: { url?: string } };
 }
 
 function isMissingApiRoute(status: number, payload: unknown): boolean {
@@ -263,7 +266,7 @@ async function syncMetaDirectlyFromBrowser(accessToken: string): Promise<SyncMet
       | { ok: true; data: DirectAccountsResponse }
       | { ok: false; status: number; code?: number; message: string } =
       await fetchMetaGraphDirect<DirectAccountsResponse>(
-        `/me/accounts?fields=id,name,category,username,fan_count,followers_count,is_published,access_token&limit=100${cursorQuery}`,
+        `/me/accounts?fields=id,name,category,username,fan_count,followers_count,is_published,access_token,picture.type(normal){url}&limit=100${cursorQuery}`,
         cleanToken
       );
 
@@ -363,10 +366,19 @@ async function syncMetaDirectlyFromBrowser(accessToken: string): Promise<SyncMet
           ? Math.min(100, Number(((engagedUsers / reach30d) * 100).toFixed(2)))
           : 0;
 
+      const rawPic = item.picture?.data?.url;
+      const pictureUrl =
+        typeof rawPic === 'string' &&
+        rawPic.startsWith('https://') &&
+        rawPic.length <= 1000
+          ? rawPic
+          : undefined;
+
       return {
         fbPageId: pageId,
         name: String(item.name).slice(0, 120),
         handle: item.username ? `@${String(item.username).replace(/^@/, '')}` : '',
+        ...(pictureUrl ? { pictureUrl } : {}),
         category: String(item.category ?? 'General').slice(0, 60),
         status: item.is_published === false ? ('paused' as const) : ('active' as const),
         followers,
@@ -703,6 +715,9 @@ export async function saveSyncedMetaAccount(params: {
         };
         if (pg.handle) updatePayload.handle = pg.handle.slice(0, 120);
         if (pg.fbPageId) updatePayload.fbPageId = pg.fbPageId.slice(0, 120);
+        if (pg.pictureUrl && pg.pictureUrl.startsWith('https://') && pg.pictureUrl.length <= 1000) {
+          updatePayload.pictureUrl = pg.pictureUrl;
+        }
         batch.update(doc(db, pagePath), updatePayload);
       } else {
         const createPayload: Record<string, unknown> = {
@@ -723,6 +738,9 @@ export async function saveSyncedMetaAccount(params: {
           updatedAt: serverTimestamp(),
         };
         if (pg.handle) createPayload.handle = pg.handle.slice(0, 120);
+        if (pg.pictureUrl && pg.pictureUrl.startsWith('https://') && pg.pictureUrl.length <= 1000) {
+          createPayload.pictureUrl = pg.pictureUrl;
+        }
         batch.set(doc(db, pagePath), createPayload);
       }
     }
@@ -802,6 +820,10 @@ export async function fetchWorkspaceData(userId: string): Promise<{
         name: String(d.name ?? ''),
         handle: typeof d.handle === 'string' ? d.handle : undefined,
         fbPageId: typeof d.fbPageId === 'string' ? d.fbPageId : undefined,
+        pictureUrl:
+          typeof d.pictureUrl === 'string' && d.pictureUrl.startsWith('https://')
+            ? d.pictureUrl
+            : undefined,
         category: String(d.category ?? 'General'),
         status:
           d.status === 'restricted'
@@ -1685,6 +1707,66 @@ export async function deleteReelPost(userId: string, postId: string): Promise<vo
     await deleteDoc(doc(db, path));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+const REEL_POST_KEEP_LIMIT = 50;
+const REEL_POST_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const PRUNE_COOLDOWN_MS = 24 * 60 * 60 * 1000; // Run at most once per day per user
+
+/**
+ * Automatically deletes old Reel post history logs so Firestore storage stays clean and bounded.
+ * Keeps the newest 50 entries and deletes anything beyond 50 or older than 30 days.
+ * Throttled via localStorage to run at most once every 24 hours per user.
+ */
+export async function pruneOldReelPosts(userId: string): Promise<number> {
+  const stampKey = `f10_prune_posts_${userId}`;
+  try {
+    const lastRunRaw = window.localStorage.getItem(stampKey);
+    const lastRun = lastRunRaw ? Number(lastRunRaw) : 0;
+    if (Number.isFinite(lastRun) && Date.now() - lastRun < PRUNE_COOLDOWN_MS) {
+      return 0;
+    }
+    window.localStorage.setItem(stampKey, String(Date.now()));
+  } catch {
+    // Proceed cleanly even if localStorage is blocked
+  }
+
+  const path = `users/${userId}/reelPosts`;
+  try {
+    const q = query(
+      collection(db, path),
+      where('ownerId', '==', userId),
+      limit(150)
+    );
+    const snap = await getDocs(q);
+    if (snap.empty) return 0;
+
+    const cutoff = Date.now() - REEL_POST_MAX_AGE_MS;
+    const rows = snap.docs.map((docSnap) => {
+      const ts = docSnap.data().createdAt as Timestamp | null | undefined;
+      const ms = ts && typeof ts.toMillis === 'function' ? ts.toMillis() : Date.now();
+      return { id: docSnap.id, ms };
+    });
+
+    rows.sort((a, b) => b.ms - a.ms);
+
+    const toDelete = rows.filter(
+      (row, idx) => idx >= REEL_POST_KEEP_LIMIT || row.ms < cutoff
+    );
+
+    if (toDelete.length === 0) return 0;
+
+    for (let i = 0; i < toDelete.length; i += 400) {
+      const batch = writeBatch(db);
+      for (const row of toDelete.slice(i, i + 400)) {
+        batch.delete(doc(db, `${path}/${row.id}`));
+      }
+      await batch.commit();
+    }
+    return toDelete.length;
+  } catch {
+    return 0;
   }
 }
 

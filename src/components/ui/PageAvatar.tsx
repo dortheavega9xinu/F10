@@ -2,12 +2,10 @@ import { useEffect, useState } from 'react';
 
 interface PageAvatarProps {
   name: string;
-  fbPageId?: string;
+  pictureUrl?: string;
   size?: 'sm' | 'md' | 'lg';
   className?: string;
 }
-
-const NUMERIC_ID_RE = /^\d{5,32}$/;
 
 const SIZE_CLASSES: Record<NonNullable<PageAvatarProps['size']>, string> = {
   sm: 'w-7 h-7 text-[10px]',
@@ -22,17 +20,21 @@ function getInitials(name: string): string {
   return `${words[0][0]}${words[1][0]}`.toUpperCase();
 }
 
+/**
+ * Renders a cached Facebook Page profile picture stored during Sync (0 Meta API calls per render).
+ * Falls back smoothly to monogram initials if not yet synced or if the CDN URL expires.
+ */
 export function PageAvatar({
   name,
-  fbPageId,
+  pictureUrl,
   size = 'md',
   className = '',
 }: PageAvatarProps) {
   const [imgFailed, setImgFailed] = useState(false);
-  const validId = fbPageId && NUMERIC_ID_RE.test(fbPageId.trim()) ? fbPageId.trim() : '';
-  const src = validId
-    ? `https://graph.facebook.com/v21.0/${encodeURIComponent(validId)}/picture?type=normal`
-    : '';
+  const src =
+    typeof pictureUrl === 'string' && pictureUrl.startsWith('https://')
+      ? pictureUrl
+      : '';
 
   useEffect(() => {
     setImgFailed(false);
@@ -50,6 +52,7 @@ export function PageAvatar({
           src={src}
           alt=""
           loading="lazy"
+          decoding="async"
           referrerPolicy="no-referrer"
           onError={() => setImgFailed(true)}
           className="w-full h-full object-cover"

@@ -17,9 +17,18 @@ import {
   fetchSealedTokens,
   fetchWorkspaceData,
   hydrateServerTokens,
+  pruneOldReelPosts,
   type FbAccount,
   type FbPage,
 } from '../workspaceApi';
+import {
+  clearWorkspaceCache,
+  isWorkspaceCacheFresh,
+  pruneWorkspaceCaches,
+  readWorkspaceCache,
+  updateCachedPages,
+  writeWorkspaceCache,
+} from '../workspaceCache';
 import { PostSection } from './workspace/PostSection';
 import { PagesSection } from './workspace/PagesSection';
 import { AccountsSection } from './workspace/AccountsSection';
@@ -56,10 +65,16 @@ export function WorkspaceShell({
   const [loadError, setLoadError] = useState('');
   const [toast, setToast] = useState('');
 
-  const [accounts, setAccounts] = useState<FbAccount[]>([]);
-  const [pages, setPages] = useState<FbPage[]>([]);
+  const [accounts, setAccounts] = useState<FbAccount[]>(
+    () => readWorkspaceCache(user.uid)?.accounts ?? []
+  );
+  const [pages, setPages] = useState<FbPage[]>(
+    () => readWorkspaceCache(user.uid)?.pages ?? []
+  );
   const [sealedTokens, setSealedTokens] = useState<Map<string, string>>(() => new Map());
-  const [readyTokenHints, setReadyTokenHints] = useState<Map<string, string>>(() => new Map());
+  const [readyTokenHints, setReadyTokenHints] = useState<Map<string, string>>(
+    () => readWorkspaceCache(user.uid)?.readyTokenHints ?? new Map()
+  );
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -68,13 +83,73 @@ export function WorkspaceShell({
     }, 3400);
   };
 
+  const syncTokensInBackground = useCallback(
+    async (
+      cachedAccounts?: FbAccount[],
+      cachedPages?: FbPage[]
+    ): Promise<Map<string, string>> => {
+      try {
+        const tokenRecords = await fetchSealedTokens(user.uid);
+        const sealedMap = new Map<string, string>();
+        for (const rec of tokenRecords) {
+          sealedMap.set(rec.fbUserId, rec.sealedToken);
+        }
+        setSealedTokens(sealedMap);
+
+        const hydrated = await hydrateServerTokens(tokenRecords);
+        const hintMap = new Map<string, string>();
+        for (const item of hydrated.ready) {
+          hintMap.set(item.fbUserId, item.tokenHint);
+        }
+        setReadyTokenHints(hintMap);
+
+        if (cachedAccounts && cachedPages) {
+          writeWorkspaceCache(user.uid, {
+            accounts: cachedAccounts,
+            pages: cachedPages,
+            readyTokenHints: hintMap,
+          });
+        }
+        return hintMap;
+      } catch {
+        return new Map();
+      }
+    },
+    [user.uid]
+  );
+
   const loadWorkspace = useCallback(
-    async (isRefresh = false, toastMsg?: string) => {
-      if (isRefresh) {
+    async (isRefresh = false, toastMsg?: string, forceNetwork = false) => {
+      const cached = readWorkspaceCache(user.uid);
+      const hasCachedData = Boolean(cached && (cached.accounts.length > 0 || cached.pages.length > 0));
+
+      // Instant render from smart cache when available and fresh (0 redundant Firestore/API reads)
+      if (!forceNetwork && isWorkspaceCacheFresh(cached) && cached) {
+        setAccounts(cached.accounts);
+        setPages(cached.pages);
+        setReadyTokenHints(cached.readyTokenHints);
+        setLoading(false);
+        setRefreshing(false);
+        setLoadError('');
+        // Only load sealed tokens into memory so publishing stays ready (never persisted in localStorage)
+        void syncTokensInBackground();
+        if (toastMsg) showToast(toastMsg);
+        return;
+      }
+
+      if (hasCachedData && cached && !isRefresh) {
+        // Stale-while-revalidate: show cached data instantly while refreshing in background
+        setAccounts(cached.accounts);
+        setPages(cached.pages);
+        setReadyTokenHints(cached.readyTokenHints);
+        setLoading(false);
+        setRefreshing(true);
+      } else if (isRefresh) {
         setRefreshing(true);
       } else {
         setLoading(true);
       }
+
       setLoadError('');
       try {
         const [data, tokenRecords] = await Promise.all([
@@ -97,22 +172,45 @@ export function WorkspaceShell({
         }
         setReadyTokenHints(hintMap);
 
+        writeWorkspaceCache(user.uid, {
+          accounts: data.accounts,
+          pages: data.pages,
+          readyTokenHints: hintMap,
+        });
+
         if (toastMsg) showToast(toastMsg);
       } catch {
-        setLoadError('Unable to load workspace data. Please try refreshing.');
+        if (!hasCachedData) {
+          setLoadError('Unable to load workspace data. Please try refreshing.');
+        }
       } finally {
         setLoading(false);
         setRefreshing(false);
       }
     },
-    [user.uid]
+    [user.uid, syncTokensInBackground]
   );
 
   useEffect(() => {
-    void loadWorkspace(false);
+    void loadWorkspace(false, undefined, false);
   }, [loadWorkspace]);
 
+  // Silent periodic hygiene: remove stale local caches and old post logs (max once per 24h)
+  useEffect(() => {
+    pruneWorkspaceCaches();
+    void pruneOldReelPosts(user.uid);
+  }, [user.uid]);
+
+  const handlePagesUpdated = useCallback(
+    (nextPages: FbPage[]) => {
+      setPages(nextPages);
+      updateCachedPages(user.uid, nextPages);
+    },
+    [user.uid]
+  );
+
   const handleSignOut = async () => {
+    clearWorkspaceCache(user.uid);
     await signOut(auth);
     onNavigateHome();
   };
@@ -312,7 +410,7 @@ export function WorkspaceShell({
           <button
             type="button"
             disabled={refreshing}
-            onClick={() => void loadWorkspace(true)}
+            onClick={() => void loadWorkspace(true, undefined, true)}
             className="min-h-[38px] px-3 rounded-lg border border-[#E2E8F0] bg-white hover:bg-[#F7F9FC] text-xs font-medium text-[#526075] hover:text-[#0B1220] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
           >
             <RefreshCw
@@ -373,7 +471,7 @@ export function WorkspaceShell({
               sealedTokens={sealedTokens}
               readyTokenHints={readyTokenHints}
               onOpenAccounts={() => setTab('accounts')}
-              onReload={(msg) => loadWorkspace(true, msg)}
+              onReload={(msg) => loadWorkspace(true, msg, true)}
               onNotify={(msg) => showToast(msg)}
             />
           ) : tab === 'pages' ? (
@@ -383,7 +481,7 @@ export function WorkspaceShell({
               pages={pages}
               sealedTokens={sealedTokens}
               readyTokenHints={readyTokenHints}
-              onPagesUpdated={setPages}
+              onPagesUpdated={handlePagesUpdated}
               onOpenAccounts={() => setTab('accounts')}
               onNotify={(msg) => showToast(msg)}
             />
@@ -394,7 +492,7 @@ export function WorkspaceShell({
               pages={pages}
               sealedTokens={sealedTokens}
               readyTokenHints={readyTokenHints}
-              onReload={(msg) => loadWorkspace(true, msg)}
+              onReload={(msg) => loadWorkspace(true, msg, true)}
             />
           ) : (
             <AnalyticsSection
@@ -402,7 +500,7 @@ export function WorkspaceShell({
               accounts={accounts}
               pages={pages}
               onOpenAccounts={() => setTab('accounts')}
-              onReload={(msg) => loadWorkspace(true, msg)}
+              onReload={(msg) => loadWorkspace(true, msg, true)}
             />
           )}
         </main>

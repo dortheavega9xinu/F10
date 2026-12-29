@@ -809,6 +809,28 @@ export function PostSection({
     const failed = all.filter((j) => j.status === 'failed').length;
     const canceled = all.filter((j) => j.status === 'canceled').length;
 
+    // Immediately clean up temporary R2 videos once every target Page has succeeded
+    const touchedItemIds = new Set(all.map((j) => j.itemId));
+    for (const itemId of touchedItemIds) {
+      const card = queueRef.current.find((item) => item.id === itemId);
+      if (!card || !card.objectKey || card.selectedPageIds.length === 0) continue;
+      const hasUnfinishedJob = all.some(
+        (j) =>
+          j.itemId === itemId &&
+          (j.status === 'waiting' || j.status === 'publishing' || j.status === 'canceled')
+      );
+      if (hasUnfinishedJob) continue;
+      const donePageIds = new Set(
+        card.results.filter((r) => r.status !== 'failed').map((r) => r.pageDocId)
+      );
+      const allSucceeded = card.selectedPageIds.every((pid) => donePageIds.has(pid));
+      if (allSucceeded) {
+        const keyToDelete = card.objectKey;
+        patchItem(itemId, (prev) => ({ ...prev, objectKey: undefined }));
+        void deleteR2Object(keyToDelete);
+      }
+    }
+
     void refreshHistoryQuietly();
 
     if (canceled > 0) {
@@ -1401,13 +1423,6 @@ export function PostSection({
                 const allSelectedDone =
                   selectedPages.length > 0 &&
                   selectedPages.every((pg) => doneIds.has(pg.id));
-                const canPublishSingle =
-                  item.uploadState === 'ready' &&
-                  Boolean(item.objectKey) &&
-                  selectedPages.length > 0 &&
-                  !allSelectedDone &&
-                  !itemLocked &&
-                  !batchActive;
 
                 const pageButtonLabel =
                   selectedPages.length === 0
@@ -1578,7 +1593,7 @@ export function PostSection({
                           </div>
                         </div>
 
-                        {/* Page Selection button directly under caption + per-card Publish action */}
+                        {/* Page Selection button directly under caption */}
                         <div className="pt-2 border-t border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2.5">
                           <button
                             type="button"
@@ -1593,7 +1608,7 @@ export function PostSection({
                             {selectedPages.length === 1 ? (
                               <PageAvatar
                                 name={selectedPages[0].name}
-                                fbPageId={selectedPages[0].fbPageId}
+                                pictureUrl={selectedPages[0].pictureUrl}
                                 size="sm"
                                 className="!w-5 !h-5 !text-[9px]"
                               />
@@ -1609,55 +1624,16 @@ export function PostSection({
                             <ChevronDown className="w-3.5 h-3.5 text-[#64748B] shrink-0" aria-hidden="true" />
                           </button>
 
-                          <div className="flex items-center gap-2 shrink-0">
-                            {failedResults.length > 0 && !itemLocked && !batchActive && (
-                              <button
-                                type="button"
-                                onClick={() => handlePublishSingleItem(item, true)}
-                                className="min-h-[38px] px-3 rounded-lg border border-[#B91C1C]/30 bg-white hover:bg-[#FEF2F2] text-xs font-semibold text-[#B91C1C] inline-flex items-center gap-1.5 transition-colors"
-                              >
-                                <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                                <span>Retry failed</span>
-                              </button>
-                            )}
-
+                          {failedResults.length > 0 && !itemLocked && !batchActive && (
                             <button
                               type="button"
-                              disabled={!canPublishSingle}
-                              onClick={() => handlePublishSingleItem(item, false)}
-                              className={`min-h-[38px] px-3.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
-                                item.isPublishing || itemActiveJobs.length > 0
-                                  ? 'bg-[#1D4ED8] text-white opacity-85'
-                                  : canPublishSingle
-                                  ? 'bg-[#0B1220] hover:bg-[#1D4ED8] text-white'
-                                  : 'bg-[#F1F5F9] text-[#94A3B8] cursor-not-allowed'
-                              }`}
+                              onClick={() => handlePublishSingleItem(item, true)}
+                              className="min-h-[38px] px-3 rounded-lg border border-[#B91C1C]/30 bg-white hover:bg-[#FEF2F2] text-xs font-semibold text-[#B91C1C] inline-flex items-center gap-1.5 transition-colors shrink-0"
                             >
-                              {item.isPublishing ? (
-                                <>
-                                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                                  <span>Publishing...</span>
-                                </>
-                              ) : itemActiveJobs.length > 0 ? (
-                                <>
-                                  <Clock className="w-3.5 h-3.5" aria-hidden="true" />
-                                  <span>Scheduled ({itemActiveJobs.length})</span>
-                                </>
-                              ) : allSelectedDone ? (
-                                <>
-                                  <CheckCircle2 className="w-3.5 h-3.5 text-[#15803D]" aria-hidden="true" />
-                                  <span>Done</span>
-                                </>
-                              ) : (
-                                <>
-                                  <Send className="w-3 h-3" aria-hidden="true" />
-                                  <span>
-                                    {publishMode === 'DRAFT' ? 'Save Draft' : 'Publish'}
-                                  </span>
-                                </>
-                              )}
+                              <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>Retry failed</span>
                             </button>
-                          </div>
+                          )}
                         </div>
 
                         {/* Active Spam Shield scheduled countdown lines */}
@@ -1929,7 +1905,7 @@ export function PostSection({
         readyTokenHints={readyTokenHints}
         sealedTokens={sealedTokens}
         initialSelectedIds={pickerItem?.selectedPageIds ?? []}
-        showApplyToAll={queue.length > 1}
+        showApplyToAll={false}
         onClose={() => setPickerItemId(null)}
         onSave={handleSavePagesForItem}
       />

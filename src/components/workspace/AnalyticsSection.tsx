@@ -575,7 +575,7 @@ export function AnalyticsSection({
                         >
                           <td className="py-3 px-5 whitespace-nowrap">
                             <div className="flex items-center gap-2.5">
-                              <PageAvatar name={pg.name} fbPageId={pg.fbPageId} size="sm" />
+                              <PageAvatar name={pg.name} pictureUrl={pg.pictureUrl} size="sm" />
                               <div className="min-w-0">
                                 <p className="font-semibold text-[#0B1220]">{pg.name}</p>
                                 <p className="text-xs text-[#64748B]">
