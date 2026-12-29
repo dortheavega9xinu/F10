@@ -44,6 +44,9 @@ function initDatabase(firebaseApp: FirebaseApp): Firestore {
       firebaseApp,
       {
         experimentalForceLongPolling: true,
+        experimentalLongPollingOptions: {
+          timeoutSeconds: 15,
+        },
       },
       firebaseConfig.firestoreDatabaseId
     );
@@ -233,6 +236,7 @@ async function incrementSiteCounter(
 }
 
 export async function recordSiteVisitOncePerSession(): Promise<void> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   const KEY = 'f10_visit_recorded';
   try {
     if (window.sessionStorage.getItem(KEY) === '1') return;
