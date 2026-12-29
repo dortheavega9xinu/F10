@@ -1,4 +1,4 @@
-import { createMetaApiApp } from './_metaApp.ts';
+import { createMetaApiApp } from './_metaApp.js';
 
 const app = createMetaApiApp();
 

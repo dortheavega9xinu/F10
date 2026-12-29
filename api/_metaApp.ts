@@ -1,4 +1,3 @@
-import 'dotenv/config';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import crypto from 'crypto';
 import fs from 'fs';
@@ -213,6 +212,7 @@ function loadFirebaseProjectId(): string {
     path.resolve(process.cwd(), 'firebase-applet-config.json'),
     path.resolve(__dirname, 'firebase-applet-config.json'),
     path.resolve(__dirname, '..', 'firebase-applet-config.json'),
+    path.resolve(__dirname, '..', '..', 'firebase-applet-config.json'),
   ];
   for (const target of candidates) {
     if (fs.existsSync(target)) {
@@ -225,15 +225,20 @@ function loadFirebaseProjectId(): string {
     }
   }
   throw new Error(
-    'Missing Firebase projectId. Set FIREBASE_PROJECT_ID or include firebase-applet-config.json.'
+    'Missing Firebase projectId. Set FIREBASE_PROJECT_ID in environment variables or include firebase-applet-config.json.'
   );
 }
 
-const firebaseAdminApp = getApps().length
-  ? getApp()
-  : initializeApp({ projectId: loadFirebaseProjectId() });
+let cachedAdminAuth: ReturnType<typeof getAdminAuth> | null = null;
 
-const adminAuth = getAdminAuth(firebaseAdminApp);
+function getAdminAuthLazy(): ReturnType<typeof getAdminAuth> {
+  if (cachedAdminAuth) return cachedAdminAuth;
+  const firebaseAdminApp = getApps().length
+    ? getApp()
+    : initializeApp({ projectId: loadFirebaseProjectId() });
+  cachedAdminAuth = getAdminAuth(firebaseAdminApp);
+  return cachedAdminAuth;
+}
 
 interface AuthenticatedRequest extends Request {
   uid?: string;
@@ -362,6 +367,16 @@ async function requireFirebaseAuth(
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
+  let adminAuth: ReturnType<typeof getAdminAuth>;
+  try {
+    adminAuth = getAdminAuthLazy();
+  } catch (err) {
+    const msg =
+      err instanceof Error ? err.message : 'Firebase Admin configuration is missing.';
+    res.status(500).json({ error: msg });
+    return;
+  }
+
   try {
     const decoded = await adminAuth.verifyIdToken(idToken);
     req.uid = decoded.uid;
@@ -1707,6 +1722,17 @@ export function createMetaApiApp(): express.Express {
   // Return JSON 404 for unknown API paths instead of falling through to SPA HTML
   app.all('/api/*', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  // Return JSON error payloads instead of HTML stack traces for unhandled errors
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const msg =
+      err instanceof Error && err.message
+        ? err.message.slice(0, 220)
+        : 'Internal server error.';
+    if (!res.headersSent) {
+      res.status(500).json({ error: msg });
+    }
   });
 
   return app;
