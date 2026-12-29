@@ -3,8 +3,6 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { initializeApp, getApps, getApp } from 'firebase-admin/app';
-import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import {
   S3Client,
   PutObjectCommand,
@@ -229,15 +227,136 @@ function loadFirebaseProjectId(): string {
   );
 }
 
-let cachedAdminAuth: ReturnType<typeof getAdminAuth> | null = null;
+interface FirebaseJwk extends crypto.JsonWebKey {
+  kid?: string;
+  alg?: string;
+  use?: string;
+}
 
-function getAdminAuthLazy(): ReturnType<typeof getAdminAuth> {
-  if (cachedAdminAuth) return cachedAdminAuth;
-  const firebaseAdminApp = getApps().length
-    ? getApp()
-    : initializeApp({ projectId: loadFirebaseProjectId() });
-  cachedAdminAuth = getAdminAuth(firebaseAdminApp);
-  return cachedAdminAuth;
+const FIREBASE_JWKS_URL =
+  'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
+
+let cachedFirebaseJwks = new Map<string, crypto.KeyObject>();
+let cachedFirebaseJwksExpiresAt = 0;
+
+async function getFirebasePublicKey(kid: string, forceRefresh = false): Promise<crypto.KeyObject | null> {
+  if (!forceRefresh && Date.now() < cachedFirebaseJwksExpiresAt) {
+    const hit = cachedFirebaseJwks.get(kid);
+    if (hit) return hit;
+  }
+
+  const res = await fetch(FIREBASE_JWKS_URL, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch Firebase signing keys (status ${res.status}).`);
+  }
+
+  const cacheControl = res.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Math.max(60, Math.min(86400, Number(maxAgeMatch[1]))) : 3600;
+
+  const payload = (await res.json()) as { keys?: FirebaseJwk[] };
+  const nextMap = new Map<string, crypto.KeyObject>();
+  if (Array.isArray(payload.keys)) {
+    for (const jwk of payload.keys) {
+      if (jwk && typeof jwk.kid === 'string' && jwk.kty === 'RSA') {
+        try {
+          nextMap.set(jwk.kid, crypto.createPublicKey({ key: jwk, format: 'jwk' }));
+        } catch {
+          // Skip invalid JWK entry
+        }
+      }
+    }
+  }
+
+  cachedFirebaseJwks = nextMap;
+  cachedFirebaseJwksExpiresAt = Date.now() + maxAgeSec * 1000;
+  return nextMap.get(kid) ?? null;
+}
+
+function decodeBase64UrlJson<T>(segment: string): T | null {
+  try {
+    const raw = Buffer.from(segment, 'base64url').toString('utf8');
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+async function verifyFirebaseIdToken(
+  idToken: string
+): Promise<{ uid: string; email?: string }> {
+  const parts = idToken.split('.');
+  if (parts.length !== 3) {
+    throw new Error('Malformed token.');
+  }
+  const [headerB64, payloadB64, signatureB64] = parts;
+  if (!headerB64 || !payloadB64 || !signatureB64) {
+    throw new Error('Malformed token.');
+  }
+
+  const header = decodeBase64UrlJson<{ alg?: unknown; kid?: unknown }>(headerB64);
+  if (!header || header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
+    throw new Error('Unsupported token header.');
+  }
+
+  const payload = decodeBase64UrlJson<{
+    aud?: unknown;
+    iss?: unknown;
+    sub?: unknown;
+    exp?: unknown;
+    iat?: unknown;
+    auth_time?: unknown;
+    email?: unknown;
+  }>(payloadB64);
+  if (!payload) {
+    throw new Error('Malformed token payload.');
+  }
+
+  const projectId = loadFirebaseProjectId();
+  const now = Math.floor(Date.now() / 1000);
+  if (payload.aud !== projectId) {
+    throw new Error('Invalid token audience.');
+  }
+  if (payload.iss !== `https://securetoken.google.com/${projectId}`) {
+    throw new Error('Invalid token issuer.');
+  }
+  if (typeof payload.sub !== 'string' || payload.sub.length < 1 || payload.sub.length > 128) {
+    throw new Error('Invalid token subject.');
+  }
+  if (typeof payload.exp !== 'number' || payload.exp <= now) {
+    throw new Error('Token expired.');
+  }
+  if (typeof payload.iat !== 'number' || payload.iat > now + 60) {
+    throw new Error('Invalid token issued-at time.');
+  }
+  if (typeof payload.auth_time !== 'number' || payload.auth_time > now + 60) {
+    throw new Error('Invalid token auth time.');
+  }
+
+  let publicKey = await getFirebasePublicKey(header.kid, false);
+  if (!publicKey) {
+    publicKey = await getFirebasePublicKey(header.kid, true);
+  }
+  if (!publicKey) {
+    throw new Error('Unknown signing key.');
+  }
+
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const sigBuffer = Buffer.from(signatureB64, 'base64url');
+  if (!verifier.verify(publicKey, sigBuffer)) {
+    throw new Error('Invalid token signature.');
+  }
+
+  return {
+    uid: payload.sub,
+    email: typeof payload.email === 'string' ? payload.email : undefined,
+  };
 }
 
 interface AuthenticatedRequest extends Request {
@@ -367,22 +486,17 @@ async function requireFirebaseAuth(
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
-  let adminAuth: ReturnType<typeof getAdminAuth>;
   try {
-    adminAuth = getAdminAuthLazy();
-  } catch (err) {
-    const msg =
-      err instanceof Error ? err.message : 'Firebase Admin configuration is missing.';
-    res.status(500).json({ error: msg });
-    return;
-  }
-
-  try {
-    const decoded = await adminAuth.verifyIdToken(idToken);
+    const decoded = await verifyFirebaseIdToken(idToken);
     req.uid = decoded.uid;
     req.userEmail = decoded.email;
     next();
-  } catch {
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (msg.includes('Missing Firebase projectId')) {
+      res.status(500).json({ error: msg });
+      return;
+    }
     res.status(401).json({ error: 'Invalid or expired session. Please sign in again.' });
   }
 }
