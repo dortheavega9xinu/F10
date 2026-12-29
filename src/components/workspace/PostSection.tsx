@@ -1442,13 +1442,13 @@ export function PostSection({
                         : 'border-[#E2E8F0]'
                     }`}
                   >
-                    <div className="p-4 sm:p-5 flex gap-4">
-                      {/* Left 9:16 Video Thumbnail */}
+                    <div className="p-4 sm:p-5 flex items-start gap-3.5 sm:gap-4">
+                      {/* Left Video Thumbnail */}
                       <button
                         type="button"
                         onClick={() => setPreviewItem(item)}
                         title="Preview video"
-                        className="group relative w-[76px] sm:w-[88px] aspect-[9/16] rounded-lg bg-[#0B1220] overflow-hidden shrink-0 border border-[#E2E8F0] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]"
+                        className="group relative self-start w-[96px] sm:w-[104px] aspect-[3/4] rounded-xl bg-[#0B1220] overflow-hidden shrink-0 border border-[#E2E8F0] shadow-xs focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]"
                       >
                         <video
                           src={item.previewUrl}
@@ -1457,12 +1457,12 @@ export function PostSection({
                           preload="metadata"
                           className="w-full h-full object-cover"
                         />
-                        <span className="absolute inset-0 bg-[#0B1220]/25 group-hover:bg-[#0B1220]/40 transition-colors flex items-center justify-center">
-                          <span className="w-8 h-8 rounded-full bg-white/90 text-[#0B1220] flex items-center justify-center shadow-sm">
+                        <span className="absolute inset-0 bg-[#0B1220]/20 group-hover:bg-[#0B1220]/35 transition-colors flex items-center justify-center">
+                          <span className="w-7 h-7 rounded-full bg-white/90 text-[#0B1220] flex items-center justify-center shadow-sm">
                             <Play className="w-3.5 h-3.5 fill-current ml-0.5" aria-hidden="true" />
                           </span>
                         </span>
-                        <span className="absolute top-1.5 left-1.5 text-[10px] font-mono font-semibold text-white bg-[#0B1220]/70 px-1.5 py-0.5 rounded">
+                        <span className="absolute top-1.5 left-1.5 text-[10px] font-mono font-semibold text-white bg-[#0B1220]/65 backdrop-blur-[2px] px-1.5 py-0.5 rounded-md">
                           #{idx + 1}
                         </span>
                       </button>
