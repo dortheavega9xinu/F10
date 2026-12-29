@@ -1442,52 +1442,52 @@ export function PostSection({
                         : 'border-[#E2E8F0]'
                     }`}
                   >
-                    <div className="p-4 sm:p-5 flex items-start gap-3.5 sm:gap-4">
-                      {/* Left Video Thumbnail */}
+                    <div className="flex items-stretch">
+                      {/* Full-height edge-to-edge Reel preview */}
                       <button
                         type="button"
                         onClick={() => setPreviewItem(item)}
                         title="Preview video"
-                        className="group relative self-start w-[96px] sm:w-[104px] aspect-[3/4] rounded-xl bg-[#0B1220] overflow-hidden shrink-0 border border-[#E2E8F0] shadow-xs focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]"
+                        className="group relative w-[114px] min-[360px]:w-[128px] sm:w-[148px] shrink-0 bg-[#0B1220] border-r border-[#E2E8F0] overflow-hidden focus:outline-none focus:ring-2 focus:ring-inset focus:ring-[#1D4ED8]"
                       >
                         <video
                           src={item.previewUrl}
                           muted
                           playsInline
                           preload="metadata"
-                          className="w-full h-full object-cover"
+                          className="absolute inset-0 w-full h-full object-cover"
                         />
-                        <span className="absolute inset-0 bg-[#0B1220]/20 group-hover:bg-[#0B1220]/35 transition-colors flex items-center justify-center">
-                          <span className="w-7 h-7 rounded-full bg-white/90 text-[#0B1220] flex items-center justify-center shadow-sm">
-                            <Play className="w-3.5 h-3.5 fill-current ml-0.5" aria-hidden="true" />
+                        <span className="absolute inset-0 bg-gradient-to-t from-[#0B1220]/35 via-[#0B1220]/10 to-[#0B1220]/20 group-hover:bg-[#0B1220]/35 transition-colors flex items-center justify-center">
+                          <span className="w-9 h-9 rounded-full bg-white/90 text-[#0B1220] flex items-center justify-center shadow-md group-hover:scale-105 transition-transform">
+                            <Play className="w-4 h-4 fill-current ml-0.5" aria-hidden="true" />
                           </span>
                         </span>
-                        <span className="absolute top-1.5 left-1.5 text-[10px] font-mono font-semibold text-white bg-[#0B1220]/65 backdrop-blur-[2px] px-1.5 py-0.5 rounded-md">
+                        <span className="absolute top-2 left-2 text-[10px] font-mono font-semibold text-white bg-[#0B1220]/65 backdrop-blur-[2px] px-1.5 py-0.5 rounded-md">
                           #{idx + 1}
+                        </span>
+                        <span className="absolute bottom-2 left-2 right-2 flex items-center justify-between text-[10px] font-medium text-white/95 drop-shadow-xs pointer-events-none">
+                          <span className="font-mono tabular-nums bg-[#0B1220]/55 backdrop-blur-[2px] px-1.5 py-0.5 rounded">
+                            {formatFileSize(item.file.size)}
+                          </span>
                         </span>
                       </button>
 
                       {/* Right Content */}
-                      <div className="min-w-0 flex-1 flex flex-col gap-3">
+                      <div className="min-w-0 flex-1 p-3 sm:p-4 flex flex-col gap-2.5">
                         {/* Header line */}
-                        <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-start justify-between gap-1.5">
                           <div className="min-w-0">
-                            <p className="text-sm font-semibold text-[#0B1220] truncate">
+                            <p className="text-[13px] sm:text-sm font-semibold text-[#0B1220] truncate leading-snug">
                               {item.file.name}
                             </p>
-                            <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px]">
-                              <span className="font-mono text-[#64748B] tabular-nums">
-                                {formatFileSize(item.file.size)}
-                              </span>
+                            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px]">
                               {item.uploadState === 'queued' && (
                                 <span className="text-[#64748B]">Waiting to upload...</span>
                               )}
                               {item.uploadState === 'uploading' && (
-                                <span className="inline-flex items-center gap-1 font-medium text-[#1D4ED8]">
+                                <span className="inline-flex items-center gap-1 font-medium text-[#1D4ED8] tabular-nums">
                                   <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
-                                  <span>
-                                    Uploading {item.uploadPercent}% ({formatFileSize(item.uploadedBytes)})
-                                  </span>
+                                  <span>Uploading {item.uploadPercent}%</span>
                                 </span>
                               )}
                               {item.uploadState === 'ready' && !allSelectedDone && itemActiveJobs.length === 0 && (
@@ -1530,19 +1530,102 @@ export function PostSection({
                               })
                             }
                             aria-label={`Remove ${item.file.name}`}
-                            className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-[#94A3B8] hover:text-[#B91C1C] hover:bg-[#FEF2F2] transition-colors shrink-0 disabled:opacity-40"
+                            className="w-7 h-7 -mr-1 -mt-0.5 rounded-lg inline-flex items-center justify-center text-[#94A3B8] hover:text-[#B91C1C] hover:bg-[#FEF2F2] transition-colors shrink-0 disabled:opacity-40"
                           >
-                            <Trash2 className="w-4 h-4" />
+                            <Trash2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                           </button>
                         </div>
 
-                        {/* Thin upload progress bar while uploading */}
+                        {/* Caption input */}
+                        <div className="flex-1 flex flex-col">
+                          <textarea
+                            rows={2}
+                            maxLength={2200}
+                            value={item.caption}
+                            disabled={itemLocked}
+                            onChange={(e) =>
+                              patchItem(item.id, (prev) => ({
+                                ...prev,
+                                caption: e.target.value,
+                              }))
+                            }
+                            placeholder="Write Reel caption & hashtags..."
+                            className="w-full rounded-lg border border-[#DCE3EC] bg-[#F7F9FC] px-2.5 py-2 text-[13px] sm:text-sm text-[#0B1220] placeholder:text-[#94A3B8] focus:bg-white focus:border-[#1D4ED8] focus:outline-none resize-none min-h-[68px] sm:min-h-[76px] leading-snug disabled:opacity-60"
+                          />
+                          <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-[#64748B]">
+                            <span className="font-mono tabular-nums">
+                              {item.caption.length} / 2200
+                            </span>
+                            {queue.length > 1 && item.caption.trim().length > 0 && !batchActive && (
+                              <button
+                                type="button"
+                                onClick={() => handleApplyCaptionToAll(item.caption)}
+                                className="inline-flex items-center gap-1 font-medium text-[#1D4ED8] hover:underline shrink-0"
+                              >
+                                <Copy className="w-3 h-3" aria-hidden="true" />
+                                <span className="hidden sm:inline">Copy caption to all</span>
+                                <span className="sm:hidden">Copy all</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Page Selection button pinned to bottom */}
+                        <div className="mt-auto">
+                          <button
+                            type="button"
+                            disabled={itemLocked}
+                            onClick={() => setPickerItemId(item.id)}
+                            className={`w-full sm:w-auto min-h-[36px] px-3 rounded-lg border text-xs font-medium inline-flex items-center justify-between sm:justify-start gap-2 transition-colors max-w-full disabled:opacity-60 ${
+                              selectedPages.length > 0
+                                ? 'border-[#1D4ED8]/35 bg-[#EFF6FF] text-[#0B1220] hover:bg-[#DBEAFE]/60'
+                                : 'border-[#CBD5E1] bg-white text-[#526075] hover:border-[#1D4ED8] hover:text-[#0B1220]'
+                            }`}
+                          >
+                            <span className="min-w-0 inline-flex items-center gap-2">
+                              {selectedPages.length === 1 ? (
+                                <PageAvatar
+                                  name={selectedPages[0].name}
+                                  pictureUrl={selectedPages[0].pictureUrl}
+                                  size="sm"
+                                  className="!w-5 !h-5 !text-[9px]"
+                                />
+                              ) : selectedPages.length > 1 ? (
+                                <span
+                                  className="w-2 h-2 rounded-full bg-[#15803D] shrink-0"
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                <Layers className="w-3.5 h-3.5 text-[#64748B] shrink-0" aria-hidden="true" />
+                              )}
+                              <span className="truncate">{pageButtonLabel}</span>
+                            </span>
+                            <ChevronDown className="w-3.5 h-3.5 text-[#64748B] shrink-0" aria-hidden="true" />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Full-width bottom strip for upload progress, errors, scheduled jobs & results */}
+                    {(item.uploadState === 'uploading' ||
+                      item.uploadState === 'error' ||
+                      itemActiveJobs.length > 0 ||
+                      item.results.length > 0) && (
+                      <div className="border-t border-[#E2E8F0] bg-[#FAFBFD] px-3 py-2.5 sm:px-4 space-y-2">
                         {item.uploadState === 'uploading' && (
-                          <div className="h-1.5 w-full rounded-full bg-[#E2E8F0] overflow-hidden">
-                            <div
-                              className="h-full bg-[#1D4ED8] transition-all duration-150"
-                              style={{ width: `${Math.max(3, item.uploadPercent)}%` }}
-                            />
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[11px] text-[#1D4ED8] font-medium tabular-nums">
+                              <span>Uploading to Cloudflare R2...</span>
+                              <span>
+                                {item.uploadPercent}% ({formatFileSize(item.uploadedBytes)})
+                              </span>
+                            </div>
+                            <div className="h-1.5 w-full rounded-full bg-[#E2E8F0] overflow-hidden">
+                              <div
+                                className="h-full bg-[#1D4ED8] transition-all duration-150"
+                                style={{ width: `${Math.max(3, item.uploadPercent)}%` }}
+                              />
+                            </div>
                           </div>
                         )}
 
@@ -1560,85 +1643,9 @@ export function PostSection({
                           </div>
                         )}
 
-                        {/* Caption input */}
-                        <div>
-                          <textarea
-                            rows={2}
-                            maxLength={2200}
-                            value={item.caption}
-                            disabled={itemLocked}
-                            onChange={(e) =>
-                              patchItem(item.id, (prev) => ({
-                                ...prev,
-                                caption: e.target.value,
-                              }))
-                            }
-                            placeholder="Write Reel caption & hashtags..."
-                            className="w-full rounded-lg border border-[#DCE3EC] bg-[#F7F9FC] px-3 py-2 text-sm text-[#0B1220] placeholder:text-[#94A3B8] focus:bg-white focus:border-[#1D4ED8] focus:outline-none resize-y min-h-[62px] disabled:opacity-60"
-                          />
-                          <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-[#64748B]">
-                            <span className="font-mono tabular-nums">
-                              {item.caption.length} / 2200
-                            </span>
-                            {queue.length > 1 && item.caption.trim().length > 0 && !batchActive && (
-                              <button
-                                type="button"
-                                onClick={() => handleApplyCaptionToAll(item.caption)}
-                                className="inline-flex items-center gap-1 font-medium text-[#1D4ED8] hover:underline"
-                              >
-                                <Copy className="w-3 h-3" aria-hidden="true" />
-                                <span>Copy caption to all</span>
-                              </button>
-                            )}
-                          </div>
-                        </div>
-
-                        {/* Page Selection button directly under caption */}
-                        <div className="pt-2 border-t border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2.5">
-                          <button
-                            type="button"
-                            disabled={itemLocked}
-                            onClick={() => setPickerItemId(item.id)}
-                            className={`min-h-[38px] px-3.5 rounded-lg border text-xs font-medium inline-flex items-center gap-2 transition-colors max-w-full disabled:opacity-60 ${
-                              selectedPages.length > 0
-                                ? 'border-[#1D4ED8]/35 bg-[#EFF6FF] text-[#0B1220] hover:bg-[#DBEAFE]/60'
-                                : 'border-[#CBD5E1] bg-white text-[#526075] hover:border-[#1D4ED8] hover:text-[#0B1220]'
-                            }`}
-                          >
-                            {selectedPages.length === 1 ? (
-                              <PageAvatar
-                                name={selectedPages[0].name}
-                                pictureUrl={selectedPages[0].pictureUrl}
-                                size="sm"
-                                className="!w-5 !h-5 !text-[9px]"
-                              />
-                            ) : selectedPages.length > 1 ? (
-                              <span
-                                className="w-2 h-2 rounded-full bg-[#15803D] shrink-0"
-                                aria-hidden="true"
-                              />
-                            ) : (
-                              <Layers className="w-3.5 h-3.5 text-[#64748B] shrink-0" aria-hidden="true" />
-                            )}
-                            <span className="truncate">{pageButtonLabel}</span>
-                            <ChevronDown className="w-3.5 h-3.5 text-[#64748B] shrink-0" aria-hidden="true" />
-                          </button>
-
-                          {failedResults.length > 0 && !itemLocked && !batchActive && (
-                            <button
-                              type="button"
-                              onClick={() => handlePublishSingleItem(item, true)}
-                              className="min-h-[38px] px-3 rounded-lg border border-[#B91C1C]/30 bg-white hover:bg-[#FEF2F2] text-xs font-semibold text-[#B91C1C] inline-flex items-center gap-1.5 transition-colors shrink-0"
-                            >
-                              <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                              <span>Retry failed</span>
-                            </button>
-                          )}
-                        </div>
-
                         {/* Active Spam Shield scheduled countdown lines */}
                         {itemActiveJobs.length > 0 && (
-                          <div className="space-y-1.5 pt-1">
+                          <div className="space-y-1.5">
                             {itemActiveJobs.map((job) => (
                               <div
                                 key={job.id}
@@ -1664,7 +1671,7 @@ export function PostSection({
 
                         {/* Per-page publish result lines */}
                         {item.results.length > 0 && (
-                          <div className="space-y-1.5 pt-1">
+                          <div className="space-y-1.5">
                             {item.results.map((res) => (
                               <div
                                 key={res.pageDocId}
@@ -1702,8 +1709,21 @@ export function PostSection({
                             ))}
                           </div>
                         )}
+
+                        {failedResults.length > 0 && !itemLocked && !batchActive && (
+                          <div className="flex justify-end pt-0.5">
+                            <button
+                              type="button"
+                              onClick={() => handlePublishSingleItem(item, true)}
+                              className="min-h-[34px] px-3 rounded-lg border border-[#B91C1C]/30 bg-white hover:bg-[#FEF2F2] text-xs font-semibold text-[#B91C1C] inline-flex items-center gap-1.5 transition-colors shrink-0"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>Retry failed</span>
+                            </button>
+                          </div>
+                        )}
                       </div>
-                    </div>
+                    )}
                   </article>
                 );
               })}
