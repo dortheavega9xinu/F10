@@ -28,7 +28,8 @@ const MAX_REEL_SESSIONS = 50;
 const ACCOUNT_TOKEN_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours in-memory session
 const MAX_CACHED_ACCOUNTS = 200;
 const MAX_PAGES_TO_FETCH = 200;
-const MAX_INSIGHTS_CONCURRENCY = 20;
+const INSIGHTS_CONCURRENCY = 8;
+const MAX_INSIGHTS_PAGES = 100;
 
 interface R2Config {
   accountId: string;
@@ -502,6 +503,42 @@ async function requireFirebaseAuth(
   }
 }
 
+interface InsightMetricEntry {
+  name?: string;
+  values?: { value?: number | Record<string, number> | null }[];
+}
+
+interface InsightsListResponse {
+  data?: InsightMetricEntry[];
+}
+
+function extractLatestInsightNumber(entry: InsightMetricEntry | undefined): number | null {
+  if (!entry || !Array.isArray(entry.values)) return null;
+  for (let i = entry.values.length - 1; i >= 0; i--) {
+    const val = entry.values[i]?.value;
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      return Math.max(0, Math.round(val));
+    }
+  }
+  return null;
+}
+
+async function fetchSinglePageInsight(
+  pageId: string,
+  metric: string,
+  pageToken: string
+): Promise<{ ok: true; value: number | null } | { ok: false; code?: number }> {
+  const res = await fetchGraphJson<InsightsListResponse>(
+    `/${encodeURIComponent(pageId)}/insights?metric=${encodeURIComponent(metric)}&period=days_28`,
+    pageToken
+  );
+  if (!res.ok) return { ok: false, code: res.code };
+  const entry = Array.isArray(res.data.data)
+    ? res.data.data.find((m) => m.name === metric)
+    : undefined;
+  return { ok: true, value: extractLatestInsightNumber(entry) };
+}
+
 async function fetchPageOptionalMetrics(
   pageId: string,
   pageToken: string
@@ -512,35 +549,62 @@ async function fetchPageOptionalMetrics(
   engagementRate: number;
   insightsWarning: boolean;
 }> {
-  let reach30d = 0;
-  let views30d = 0;
+  let reach: number | null = null;
+  let views: number | null = null;
+  let engagedUsers: number | null = null;
   let reelsCount = 0;
-  let engagedUsers = 0;
   let insightsWarning = false;
 
-  const insightsRes = await fetchGraphJson<{
-    data?: { name?: string; values?: { value?: number | Record<string, number> }[] }[];
-  }>(
-    `/${encodeURIComponent(pageId)}/insights?metric=page_impressions_unique,page_video_views,page_post_engagements&period=days_28`,
+  // Query Meta's current unified Media View metrics first (deprecated page_impressions_unique
+  // is rejected across all API versions since June 2026 and breaks batched requests).
+  const modernRes = await fetchGraphJson<InsightsListResponse>(
+    `/${encodeURIComponent(pageId)}/insights?metric=page_media_view,page_total_media_view_unique&period=days_28`,
     pageToken
   );
 
-  if (insightsRes.ok && Array.isArray(insightsRes.data.data)) {
-    for (const metric of insightsRes.data.data) {
-      const latestVal = metric.values?.[metric.values.length - 1]?.value;
-      const numeric = typeof latestVal === 'number' && Number.isFinite(latestVal) ? latestVal : 0;
-      if (metric.name === 'page_impressions_unique') reach30d = Math.max(0, Math.round(numeric));
-      if (metric.name === 'page_video_views') views30d = Math.max(0, Math.round(numeric));
-      if (metric.name === 'page_post_engagements') engagedUsers = Math.max(0, Math.round(numeric));
+  if (modernRes.ok && Array.isArray(modernRes.data.data)) {
+    for (const metric of modernRes.data.data) {
+      const numeric = extractLatestInsightNumber(metric);
+      if (metric.name === 'page_total_media_view_unique' && numeric !== null) {
+        reach = numeric;
+      }
+      if (metric.name === 'page_media_view' && numeric !== null) {
+        views = numeric;
+      }
     }
   } else {
-    insightsWarning = true;
+    // Fallback independently so one unsupported metric never zeros out the other.
+    const [uniqueRes, mediaViewRes] = await Promise.all([
+      fetchSinglePageInsight(pageId, 'page_total_media_view_unique', pageToken),
+      fetchSinglePageInsight(pageId, 'page_media_view', pageToken),
+    ]);
+    if (uniqueRes.ok && uniqueRes.value !== null) reach = uniqueRes.value;
+    if (mediaViewRes.ok && mediaViewRes.value !== null) views = mediaViewRes.value;
+    if (!uniqueRes.ok && !mediaViewRes.ok) {
+      insightsWarning = true;
+    }
+  }
+
+  // Secondary fallbacks only if the modern metric was unavailable
+  if (reach === null) {
+    const legacyReach = await fetchSinglePageInsight(pageId, 'page_impressions_unique', pageToken);
+    if (legacyReach.ok && legacyReach.value !== null) reach = legacyReach.value;
+  }
+  if (views === null) {
+    const legacyViews = await fetchSinglePageInsight(pageId, 'page_video_views', pageToken);
+    if (legacyViews.ok && legacyViews.value !== null) views = legacyViews.value;
+  }
+
+  // Query engagements independently so it never breaks views/reach
+  const engRes = await fetchSinglePageInsight(pageId, 'page_post_engagements', pageToken);
+  if (engRes.ok && engRes.value !== null) {
+    engagedUsers = engRes.value;
   }
 
   const reelsRes = await fetchGraphJson<{
     summary?: { total_count?: number };
     data?: unknown[];
-  }>(`/${encodeURIComponent(pageId)}/video_reels?limit=1&summary=true`, pageToken);
+  }>(`/${encodeURIComponent(pageId)}/video_reels?fields=id&limit=100&summary=true`, pageToken);
 
   if (reelsRes.ok) {
     if (typeof reelsRes.data.summary?.total_count === 'number') {
@@ -550,12 +614,38 @@ async function fetchPageOptionalMetrics(
     }
   }
 
+  const reach30d = reach ?? 0;
+  const views30d = views ?? 0;
+  const engBase = reach30d > 0 ? reach30d : views30d;
   const engagementRate =
-    reach30d > 0 && engagedUsers > 0
-      ? Math.min(100, Number(((engagedUsers / reach30d) * 100).toFixed(2)))
+    engBase > 0 && engagedUsers !== null && engagedUsers > 0
+      ? Math.min(100, Number(((engagedUsers / engBase) * 100).toFixed(2)))
       : 0;
 
+  if (reach === null && views === null && engagedUsers === null) {
+    insightsWarning = true;
+  }
+
   return { reach30d, views30d, reelsCount, engagementRate, insightsWarning };
+}
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const current = nextIndex++;
+        results[current] = await fn(items[current], current);
+      }
+    })
+  );
+  return results;
 }
 
 export function createMetaApiApp(): express.Express {
@@ -790,8 +880,12 @@ export function createMetaApiApp(): express.Express {
     }
 
     let missingInsightsCount = 0;
-    const normalizedPages = await Promise.all(
-      collectedPages.slice(0, MAX_PAGES_TO_FETCH).map(async (item, index) => {
+    let skippedInsightsCount = 0;
+    const targetPages = collectedPages.slice(0, MAX_PAGES_TO_FETCH);
+    const normalizedPages = await mapWithConcurrency(
+      targetPages,
+      INSIGHTS_CONCURRENCY,
+      async (item, index) => {
         const followers = Math.max(
           0,
           Math.round(
@@ -811,9 +905,13 @@ export function createMetaApiApp(): express.Express {
           insightsWarning: false,
         };
 
-        if (item.access_token && index < MAX_INSIGHTS_CONCURRENCY) {
-          metrics = await fetchPageOptionalMetrics(item.id, item.access_token);
-          if (metrics.insightsWarning) missingInsightsCount += 1;
+        if (item.access_token) {
+          if (index < MAX_INSIGHTS_PAGES) {
+            metrics = await fetchPageOptionalMetrics(item.id, item.access_token);
+            if (metrics.insightsWarning) missingInsightsCount += 1;
+          } else {
+            skippedInsightsCount += 1;
+          }
         }
 
         const rawPic = item.picture?.data?.url;
@@ -837,12 +935,18 @@ export function createMetaApiApp(): express.Express {
           engagementRate: metrics.engagementRate,
           reelsCount: metrics.reelsCount,
         };
-      })
+      }
     );
 
     if (missingInsightsCount > 0) {
       warnings.push(
-        'Some page insights could not be loaded. Add read_insights and pages_read_engagement permissions to your token for full reach and views.'
+        `Insights could not be loaded for ${missingInsightsCount} page(s). Ensure your token includes read_insights and pages_read_engagement permissions.`
+      );
+    }
+
+    if (skippedInsightsCount > 0) {
+      warnings.push(
+        `Insights were fetched for the first ${MAX_INSIGHTS_PAGES} pages; ${skippedInsightsCount} additional page(s) were synced with follower counts only.`
       );
     }
 

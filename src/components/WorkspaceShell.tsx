@@ -499,8 +499,11 @@ export function WorkspaceShell({
               userId={user.uid}
               accounts={accounts}
               pages={pages}
+              sealedTokens={sealedTokens}
+              readyTokenHints={readyTokenHints}
               onOpenAccounts={() => setTab('accounts')}
               onReload={(msg) => loadWorkspace(true, msg, true)}
+              onNotify={(msg) => showToast(msg)}
             />
           )}
         </main>

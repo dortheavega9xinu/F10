@@ -1,34 +1,53 @@
-import { useState, useMemo, type FormEvent } from 'react';
+import { useState, useMemo, useEffect, type FormEvent } from 'react';
 import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   CheckCircle2,
+  ExternalLink,
   Link2,
   Loader2,
   PauseCircle,
   Pencil,
+  RefreshCw,
   Search,
   ShieldAlert,
+  Tag,
   X,
+  XCircle,
 } from 'lucide-react';
 import { CustomSelect, type SelectDotTone } from '../ui/CustomSelect';
 import { PageAvatar } from '../ui/PageAvatar';
 import {
+  fetchReelPosts,
+  MetaTokenError,
+  saveSyncedMetaAccount,
+  syncSavedMetaAccount,
+  updateFbAccountStatus,
   updateFbPage,
   type FbAccount,
   type FbPage,
   type FbPageStatus,
+  type ReelPost,
 } from '../../workspaceApi';
 
 interface AnalyticsSectionProps {
   userId: string;
   accounts: FbAccount[];
   pages: FbPage[];
+  sealedTokens: Map<string, string>;
+  readyTokenHints: Map<string, string>;
   onOpenAccounts: () => void;
   onReload: (toast?: string) => Promise<void>;
+  onNotify?: (toast: string) => void;
 }
 
 type ScopeMode = 'all' | 'account' | 'page';
 type PageStatusFilter = 'all' | FbPageStatus;
-type ChartMetric = 'followers' | 'reach30d' | 'views30d';
+type ChartMetric = 'views30d' | 'reach30d' | 'followers' | 'engagementRate';
+type SortKey = 'name' | 'followers' | 'reach30d' | 'views30d' | 'engagementRate' | 'reelsCount';
+type SortDir = 'asc' | 'desc';
 
 function formatCompact(num: number): string {
   if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(1)}M`;
@@ -37,11 +56,26 @@ function formatCompact(num: number): string {
 }
 
 function formatSynced(ts: { toDate: () => Date } | null | undefined): string {
-  if (!ts) return 'Just now';
+  if (!ts) return '—';
   try {
     return ts.toDate().toLocaleDateString('en-US', {
       month: 'short',
       day: 'numeric',
+    });
+  } catch {
+    return '—';
+  }
+}
+
+function formatRelativeTime(ts: { toDate: () => Date } | null | undefined): string {
+  if (!ts) return 'Just now';
+  try {
+    return ts.toDate().toLocaleString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
     });
   } catch {
     return '—';
@@ -73,19 +107,52 @@ function StatusBadgeText({ status }: { status: FbPageStatus }) {
   );
 }
 
+function SortIcon({
+  column,
+  activeKey,
+  dir,
+}: {
+  column: SortKey;
+  activeKey: SortKey;
+  dir: SortDir;
+}) {
+  if (activeKey !== column) {
+    return <ArrowUpDown className="w-3 h-3 opacity-45 shrink-0" aria-hidden="true" />;
+  }
+  return dir === 'asc' ? (
+    <ArrowUp className="w-3 h-3 text-[#1D4ED8] shrink-0" aria-hidden="true" />
+  ) : (
+    <ArrowDown className="w-3 h-3 text-[#1D4ED8] shrink-0" aria-hidden="true" />
+  );
+}
+
 export function AnalyticsSection({
   userId,
   accounts,
   pages,
+  sealedTokens,
+  readyTokenHints,
   onOpenAccounts,
   onReload,
+  onNotify,
 }: AnalyticsSectionProps) {
   const [scope, setScope] = useState<ScopeMode>('all');
   const [selectedAccountId, setSelectedAccountId] = useState<string>('');
   const [selectedPageId, setSelectedPageId] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<PageStatusFilter>('all');
+  const [tagFilter, setTagFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [chartMetric, setChartMetric] = useState<ChartMetric>('views30d');
+  const [sortKey, setSortKey] = useState<SortKey>('views30d');
+  const [sortDir, setSortDir] = useState<SortDir>('desc');
+
+  // Live sync state
+  const [syncingInsights, setSyncingInsights] = useState(false);
+  const [syncWarnings, setSyncWarnings] = useState<string[]>([]);
+
+  // Real F10 publishing activity logs
+  const [reelPosts, setReelPosts] = useState<ReelPost[]>([]);
+  const [loadingPosts, setLoadingPosts] = useState(false);
 
   // Edit Page Metrics Modal
   const [editingPage, setEditingPage] = useState<FbPage | null>(null);
@@ -96,11 +163,50 @@ export function AnalyticsSection({
   const [editEngagement, setEditEngagement] = useState('0');
   const [editReels, setEditReels] = useState('0');
   const [savingEdit, setSavingEdit] = useState(false);
+  const [editError, setEditError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    setLoadingPosts(true);
+    void fetchReelPosts(userId)
+      .then((list) => {
+        if (active) setReelPosts(list);
+      })
+      .catch(() => {
+        // Keep Analytics usable even if post history read fails
+      })
+      .finally(() => {
+        if (active) setLoadingPosts(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [userId]);
 
   const accountNameById = useMemo(
     () => new Map(accounts.map((a) => [a.id, a])),
     [accounts]
   );
+
+  const pageById = useMemo(() => new Map(pages.map((p) => [p.id, p])), [pages]);
+
+  const allTags = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const pg of pages) {
+      for (const t of pg.tags ?? []) {
+        const key = t.toLowerCase();
+        if (!map.has(key)) map.set(key, t);
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b));
+  }, [pages]);
+
+  const effectiveTagFilter =
+    tagFilter === 'all' ||
+    tagFilter === '__untagged__' ||
+    allTags.some((t) => t.toLowerCase() === tagFilter.toLowerCase())
+      ? tagFilter
+      : 'all';
 
   // Resolve default selections cleanly when switching modes
   const effectiveAccountId =
@@ -115,7 +221,8 @@ export function AnalyticsSection({
 
   const scopedPages = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return pages.filter((page) => {
+    const tagLower = effectiveTagFilter.toLowerCase();
+    const filtered = pages.filter((page) => {
       if (scope === 'account' && effectiveAccountId && page.accountId !== effectiveAccountId) {
         return false;
       }
@@ -125,31 +232,98 @@ export function AnalyticsSection({
       if (statusFilter !== 'all' && page.status !== statusFilter) {
         return false;
       }
+      if (effectiveTagFilter === '__untagged__') {
+        if ((page.tags ?? []).length > 0) return false;
+      } else if (effectiveTagFilter !== 'all') {
+        const hasTag = (page.tags ?? []).some((t) => t.toLowerCase() === tagLower);
+        if (!hasTag) return false;
+      }
       if (q) {
         const accName = accountNameById.get(page.accountId)?.name ?? '';
-        const haystack = `${page.name} ${page.handle ?? ''} ${page.category} ${accName}`.toLowerCase();
+        const tagsText = (page.tags ?? []).join(' ');
+        const haystack = `${page.name} ${page.handle ?? ''} ${page.category} ${accName} ${tagsText}`.toLowerCase();
         if (!haystack.includes(q)) return false;
       }
       return true;
     });
+
+    filtered.sort((a, b) => {
+      if (sortKey === 'name') {
+        return sortDir === 'asc'
+          ? a.name.localeCompare(b.name)
+          : b.name.localeCompare(a.name);
+      }
+      const diff = a[sortKey] - b[sortKey];
+      return sortDir === 'asc' ? diff : -diff;
+    });
+
+    return filtered;
   }, [
     pages,
     scope,
     effectiveAccountId,
     effectivePageId,
     statusFilter,
+    effectiveTagFilter,
     searchQuery,
     accountNameById,
+    sortKey,
+    sortDir,
   ]);
+
+  const scopedPageIdSet = useMemo(
+    () => new Set(scopedPages.map((p) => p.id)),
+    [scopedPages]
+  );
+
+  const scopedPosts = useMemo(() => {
+    return reelPosts.filter((post) => {
+      if (scopedPages.length === 0) return false;
+      if (scopedPageIdSet.has(post.pageDocId)) return true;
+      // Fallback match by account when scope is account/all and page was removed
+      if (scope === 'account' && post.accountId === effectiveAccountId && statusFilter === 'all' && effectiveTagFilter === 'all' && !searchQuery.trim()) {
+        return true;
+      }
+      if (scope === 'all' && statusFilter === 'all' && effectiveTagFilter === 'all' && !searchQuery.trim()) {
+        return true;
+      }
+      return false;
+    });
+  }, [
+    reelPosts,
+    scopedPages.length,
+    scopedPageIdSet,
+    scope,
+    effectiveAccountId,
+    statusFilter,
+    effectiveTagFilter,
+    searchQuery,
+  ]);
+
+  const postStats = useMemo(() => {
+    let published = 0;
+    let draft = 0;
+    let failed = 0;
+    for (const p of scopedPosts) {
+      if (p.status === 'published') published += 1;
+      else if (p.status === 'draft') draft += 1;
+      else failed += 1;
+    }
+    const attempts = published + failed;
+    const successRate = attempts > 0 ? Math.round((published / attempts) * 100) : null;
+    return { total: scopedPosts.length, published, draft, failed, successRate };
+  }, [scopedPosts]);
 
   const aggregates = useMemo(() => {
     const totalFollowers = scopedPages.reduce((sum, p) => sum + p.followers, 0);
     const totalReach = scopedPages.reduce((sum, p) => sum + p.reach30d, 0);
     const totalViews = scopedPages.reduce((sum, p) => sum + p.views30d, 0);
     const totalReels = scopedPages.reduce((sum, p) => sum + p.reelsCount, 0);
+    // Use non-zero weighted average if possible, or mean across selected pages
+    const engPages = scopedPages.filter((p) => p.engagementRate > 0);
     const avgEngagement =
-      scopedPages.length > 0
-        ? scopedPages.reduce((sum, p) => sum + p.engagementRate, 0) / scopedPages.length
+      engPages.length > 0
+        ? engPages.reduce((sum, p) => sum + p.engagementRate, 0) / engPages.length
         : 0;
     const activeCount = scopedPages.filter((p) => p.status === 'active').length;
     const pausedCount = scopedPages.filter((p) => p.status === 'paused').length;
@@ -164,15 +338,105 @@ export function AnalyticsSection({
       activeCount,
       pausedCount,
       restrictedCount,
+      hasAnyInsights: totalReach > 0 || totalViews > 0,
     };
   }, [scopedPages]);
 
   const chartData = useMemo(() => {
     const sorted = [...scopedPages].sort((a, b) => b[chartMetric] - a[chartMetric]);
     const top = sorted.slice(0, 8);
-    const maxVal = Math.max(1, ...top.map((p) => p[chartMetric]));
+    const maxVal = Math.max(
+      chartMetric === 'engagementRate' ? 0.1 : 1,
+      ...top.map((p) => p[chartMetric])
+    );
     return { items: top, maxVal };
   }, [scopedPages, chartMetric]);
+
+  const syncableAccounts = useMemo(() => {
+    const targets =
+      scope === 'account' && effectiveAccountId
+        ? accounts.filter((a) => a.id === effectiveAccountId)
+        : scope === 'page' && effectivePageId
+        ? (() => {
+            const pg = pageById.get(effectivePageId);
+            return pg ? accounts.filter((a) => a.id === pg.accountId) : [];
+          })()
+        : accounts;
+    return targets.filter(
+      (a) => a.fbUserId && (readyTokenHints.has(a.fbUserId) || sealedTokens.has(a.fbUserId))
+    );
+  }, [scope, effectiveAccountId, effectivePageId, accounts, pageById, readyTokenHints, sealedTokens]);
+
+  const handleSort = (key: SortKey) => {
+    if (sortKey === key) {
+      setSortDir((prev) => (prev === 'desc' ? 'asc' : 'desc'));
+    } else {
+      setSortKey(key);
+      setSortDir(key === 'name' ? 'asc' : 'desc');
+    }
+  };
+
+  const handleSyncInsights = async () => {
+    if (syncableAccounts.length === 0) {
+      setSyncWarnings([
+        'No active stored token found for the current selection. Reconnect the account in Accounts to refresh Meta insights.',
+      ]);
+      return;
+    }
+
+    setSyncingInsights(true);
+    setSyncWarnings([]);
+    const collectedWarnings: string[] = [];
+    let syncedAccCount = 0;
+    let updatedPagesCount = 0;
+
+    try {
+      for (const account of syncableAccounts) {
+        const fbUserId = account.fbUserId;
+        if (!fbUserId) continue;
+        try {
+          const syncResult = await syncSavedMetaAccount({
+            fbUserId,
+            sealedToken: sealedTokens.get(fbUserId),
+          });
+          const saved = await saveSyncedMetaAccount({
+            userId,
+            syncResult,
+            customLabel: account.name,
+            existingAccount: account,
+            existingPages: pages,
+          });
+          syncedAccCount += 1;
+          updatedPagesCount += saved.syncedPagesCount;
+          for (const w of syncResult.warnings) {
+            collectedWarnings.push(`${account.name}: ${w}`);
+          }
+        } catch (err) {
+          if (err instanceof MetaTokenError && err.tokenIssue) {
+            try {
+              await updateFbAccountStatus(userId, account.id, 'token_expiring');
+            } catch {
+              // Non-fatal
+            }
+          }
+          collectedWarnings.push(
+            `${account.name}: ${err instanceof Error ? err.message : 'Sync failed.'}`
+          );
+        }
+      }
+
+      setSyncWarnings(collectedWarnings);
+      if (syncedAccCount > 0) {
+        const msg = `Synced insights for ${updatedPagesCount} page(s) across ${syncedAccCount} account(s).`;
+        await onReload(msg);
+        onNotify?.(msg);
+      } else {
+        await onReload();
+      }
+    } finally {
+      setSyncingInsights(false);
+    }
+  };
 
   const openEditModal = (page: FbPage) => {
     setEditingPage(page);
@@ -182,12 +446,14 @@ export function AnalyticsSection({
     setEditViews(String(page.views30d));
     setEditEngagement(String(page.engagementRate));
     setEditReels(String(page.reelsCount));
+    setEditError('');
   };
 
   const handleSaveEdit = async (e: FormEvent) => {
     e.preventDefault();
     if (!editingPage) return;
     setSavingEdit(true);
+    setEditError('');
     try {
       await updateFbPage(userId, editingPage.id, {
         status: editStatus,
@@ -200,6 +466,10 @@ export function AnalyticsSection({
       const name = editingPage.name;
       setEditingPage(null);
       await onReload(`Updated stats for ${name}.`);
+    } catch (err) {
+      setEditError(
+        err instanceof Error ? err.message : 'Could not save page stats. Please try again.'
+      );
     } finally {
       setSavingEdit(false);
     }
@@ -220,19 +490,62 @@ export function AnalyticsSection({
             Analytics
           </h1>
           <p className="mt-1 text-sm text-[#526075]">
-            Inspect all pages across all linked accounts, focus on one account, or
-            drill into a single page.
+            Live 28-day Meta Page insights paired with real F10 publishing performance.
           </p>
         </div>
-        <span className="text-xs font-mono text-[#64748B] tabular-nums whitespace-nowrap shrink-0">
-          {scopeLabel}
-        </span>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="text-xs font-mono text-[#64748B] tabular-nums whitespace-nowrap">
+            {scopeLabel}
+          </span>
+          {accounts.length > 0 && (
+            <button
+              type="button"
+              disabled={syncingInsights}
+              onClick={() => void handleSyncInsights()}
+              className="min-h-[38px] px-3.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-xs font-semibold text-white inline-flex items-center gap-1.5 transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
+            >
+              {syncingInsights ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+              <span>{syncingInsights ? 'Syncing...' : 'Sync Insights'}</span>
+            </button>
+          )}
+        </div>
       </div>
+
+      {/* Sync warnings */}
+      {syncWarnings.length > 0 && (
+        <div
+          role="alert"
+          className="rounded-xl border border-[#F59E0B]/35 bg-[#FFFBEB] px-4 py-3 text-xs text-[#92400E] flex items-start justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#D97706]" aria-hidden="true" />
+            <ul className="space-y-1 min-w-0">
+              {syncWarnings.map((w, i) => (
+                <li key={i} className="leading-relaxed break-words">
+                  {w}
+                </li>
+              ))}
+            </ul>
+          </div>
+          <button
+            type="button"
+            aria-label="Dismiss warnings"
+            onClick={() => setSyncWarnings([])}
+            className="text-[#92400E]/70 hover:text-[#92400E] shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Multi-level Scope Controls */}
       <div className="rounded-xl border border-[#E2E8F0] bg-white p-4 flex flex-col gap-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          {/* Primary Scope Mode: All Accounts / Single Account / Single Page */}
           <div
             role="tablist"
             aria-label="Analytics selection scope"
@@ -265,7 +578,6 @@ export function AnalyticsSection({
             })}
           </div>
 
-          {/* Contextual dropdown for Single Account or Single Page */}
           {scope === 'account' && accounts.length > 0 && (
             <div className="flex items-center gap-2 min-w-0">
               <label
@@ -354,7 +666,7 @@ export function AnalyticsSection({
               type="search"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Filter pages by name, category, or account..."
+              placeholder="Filter pages by name, tag, or account..."
               aria-label="Filter analytics pages"
               className="w-full min-h-[38px] rounded-lg border border-[#E2E8F0] bg-[#F7F9FC] pl-9 pr-3 text-sm text-[#0B1220] placeholder:text-[#94A3B8] focus:bg-white focus:border-[#1D4ED8] focus:outline-none"
             />
@@ -393,6 +705,52 @@ export function AnalyticsSection({
             })}
           </div>
         </div>
+
+        {/* Tag Filter Row */}
+        {allTags.length > 0 && (
+          <div className="pt-3 border-t border-[#E2E8F0] flex items-center gap-1.5 overflow-x-auto pb-0.5">
+            <Tag className="w-3.5 h-3.5 text-[#64748B] shrink-0 mr-1" aria-hidden="true" />
+            <button
+              type="button"
+              onClick={() => setTagFilter('all')}
+              className={`min-h-[28px] px-2.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                effectiveTagFilter === 'all'
+                  ? 'bg-[#0B1220] text-white'
+                  : 'bg-[#EEF3F8] text-[#526075] hover:text-[#0B1220]'
+              }`}
+            >
+              All tags
+            </button>
+            {allTags.map((tag) => {
+              const active = effectiveTagFilter.toLowerCase() === tag.toLowerCase();
+              return (
+                <button
+                  key={tag}
+                  type="button"
+                  onClick={() => setTagFilter(active ? 'all' : tag)}
+                  className={`min-h-[28px] px-2.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    active
+                      ? 'bg-[#1D4ED8] text-white'
+                      : 'bg-[#EEF3F8] text-[#526075] hover:text-[#0B1220]'
+                  }`}
+                >
+                  {tag}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => setTagFilter(effectiveTagFilter === '__untagged__' ? 'all' : '__untagged__')}
+              className={`min-h-[28px] px-2.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                effectiveTagFilter === '__untagged__'
+                  ? 'bg-[#0B1220] text-white'
+                  : 'bg-[#EEF3F8] text-[#526075] hover:text-[#0B1220]'
+              }`}
+            >
+              Untagged
+            </button>
+          </div>
+        )}
       </div>
 
       {pages.length === 0 ? (
@@ -415,8 +773,26 @@ export function AnalyticsSection({
         </div>
       ) : (
         <>
-          {/* Aggregated KPI strip */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 border border-[#E2E8F0] rounded-xl bg-white divide-y lg:divide-y-0 divide-[#E2E8F0] overflow-hidden">
+          {/* Helpful guidance when all synced Meta insight metrics are 0 */}
+          {scopedPages.length > 0 && !aggregates.hasAnyInsights && !syncingInsights && (
+            <div className="rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] px-4 py-3 text-xs text-[#1E3A8A] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <p className="leading-relaxed">
+                28-day views and unique viewers are currently <span className="font-mono font-semibold">0</span>. Meta replaced legacy reach metrics with <span className="font-mono">page_media_view</span> &amp; <span className="font-mono">page_total_media_view_unique</span> — click <strong>Sync Insights</strong> to refresh, and confirm your token has <span className="font-mono">read_insights</span> and <span className="font-mono">pages_read_engagement</span>.
+              </p>
+              {syncableAccounts.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void handleSyncInsights()}
+                  className="min-h-[34px] px-3 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white font-semibold whitespace-nowrap shrink-0 self-start sm:self-center"
+                >
+                  Sync now
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Aggregated KPI strip with clean mobile 2x2 and desktop 4-col borders */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 border border-[#E2E8F0] rounded-xl bg-white overflow-hidden">
             {[
               {
                 label: 'Total followers',
@@ -424,26 +800,28 @@ export function AnalyticsSection({
                 meta: `${aggregates.activeCount} active · ${aggregates.pausedCount} paused · ${aggregates.restrictedCount} restricted`,
               },
               {
-                label: '30-day reach',
+                label: '28-day viewers',
                 value: formatCompact(aggregates.totalReach),
-                meta: `Across ${scopedPages.length} page(s)`,
+                meta: `Unique across ${scopedPages.length} page(s)`,
               },
               {
-                label: '30-day views',
+                label: '28-day views',
                 value: formatCompact(aggregates.totalViews),
-                meta: `${aggregates.totalReels.toLocaleString()} reels tracked`,
+                meta: `${aggregates.totalReels.toLocaleString()} reels on Meta`,
               },
               {
                 label: 'Avg engagement',
                 value: `${aggregates.avgEngagement.toFixed(1)}%`,
-                meta: 'Mean across selection',
+                meta: 'Mean of pages with data',
               },
             ].map((kpi, idx) => (
               <div
                 key={kpi.label}
-                className={`p-5 lg:p-6 ${
+                className={`p-4 sm:p-5 lg:p-6 ${
                   idx % 2 === 1 ? 'border-l border-[#E2E8F0]' : ''
-                } ${idx >= 2 ? 'lg:border-l lg:border-[#E2E8F0]' : ''}`}
+                } ${idx >= 2 ? 'border-t border-[#E2E8F0] lg:border-t-0' : ''} ${
+                  idx === 2 ? 'lg:border-l lg:border-[#E2E8F0]' : ''
+                }`}
               >
                 <p className="text-xs font-medium text-[#526075]">{kpi.label}</p>
                 <p className="mt-2 font-mono text-2xl lg:text-[28px] font-medium text-[#0B1220] tabular-nums tracking-tight">
@@ -456,9 +834,128 @@ export function AnalyticsSection({
             ))}
           </div>
 
+          {/* F10 Publishing Performance (always 100% real from Firestore logs) */}
+          <section className="rounded-xl border border-[#E2E8F0] bg-white overflow-hidden">
+            <div className="px-5 py-4 border-b border-[#E2E8F0] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display text-base font-semibold text-[#0B1220]">
+                  F10 publishing performance
+                </h2>
+                <p className="text-xs text-[#64748B] mt-0.5">
+                  Recent Reel uploads tracked directly inside F10 (up to 30 latest logs)
+                </p>
+              </div>
+              {postStats.successRate !== null && (
+                <span className="text-xs font-mono font-semibold text-[#15803D] bg-[#F0FDF4] border border-[#15803D]/20 px-2.5 py-1 rounded-md self-start sm:self-auto tabular-nums">
+                  {postStats.successRate}% success rate
+                </span>
+              )}
+            </div>
+
+            {loadingPosts ? (
+              <div className="px-5 py-8 flex items-center justify-center gap-2 text-xs text-[#64748B]">
+                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                <span>Loading publishing activity...</span>
+              </div>
+            ) : postStats.total === 0 ? (
+              <div className="px-5 py-8 text-center">
+                <p className="text-xs font-medium text-[#0B1220]">
+                  No Reel posts recorded for this selection yet
+                </p>
+                <p className="mt-1 text-[11px] text-[#64748B]">
+                  Publish Reels from the Post tab to track success rates and recent links here.
+                </p>
+              </div>
+            ) : (
+              <div>
+                <div className="grid grid-cols-3 divide-x divide-[#E2E8F0] border-b border-[#E2E8F0] bg-[#FAFBFD]">
+                  <div className="px-4 py-3 text-center sm:text-left sm:px-5">
+                    <p className="text-[11px] text-[#64748B]">Published</p>
+                    <p className="font-mono text-lg font-semibold text-[#15803D] tabular-nums">
+                      {postStats.published}
+                    </p>
+                  </div>
+                  <div className="px-4 py-3 text-center sm:text-left sm:px-5">
+                    <p className="text-[11px] text-[#64748B]">Drafts</p>
+                    <p className="font-mono text-lg font-semibold text-[#B45309] tabular-nums">
+                      {postStats.draft}
+                    </p>
+                  </div>
+                  <div className="px-4 py-3 text-center sm:text-left sm:px-5">
+                    <p className="text-[11px] text-[#64748B]">Failed</p>
+                    <p className="font-mono text-lg font-semibold text-[#B91C1C] tabular-nums">
+                      {postStats.failed}
+                    </p>
+                  </div>
+                </div>
+
+                <ul className="divide-y divide-[#E2E8F0]">
+                  {scopedPosts.slice(0, 6).map((post) => {
+                    const matchedPage = pageById.get(post.pageDocId);
+                    return (
+                      <li
+                        key={post.id}
+                        className="px-4 sm:px-5 py-3 flex items-center justify-between gap-3 text-xs hover:bg-[#F7F9FC]/60"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <PageAvatar
+                            name={post.pageName || matchedPage?.name || 'Page'}
+                            pictureUrl={matchedPage?.pictureUrl}
+                            size="sm"
+                          />
+                          <div className="min-w-0">
+                            <p className="font-semibold text-[#0B1220] truncate">
+                              {post.pageName || matchedPage?.name || 'Facebook Page'}
+                            </p>
+                            <p className="text-[11px] text-[#64748B] truncate">
+                              {post.caption || post.fileName || 'Reel upload'}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-3 shrink-0">
+                          <span className="hidden sm:inline font-mono text-[11px] text-[#64748B] tabular-nums">
+                            {formatRelativeTime(post.createdAt)}
+                          </span>
+                          {post.status === 'published' ? (
+                            <span className="inline-flex items-center gap-1 font-medium text-[#15803D]">
+                              <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>Published</span>
+                            </span>
+                          ) : post.status === 'draft' ? (
+                            <span className="inline-flex items-center gap-1 font-medium text-[#B45309]">
+                              <PauseCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>Draft</span>
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 font-medium text-[#B91C1C]">
+                              <XCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>Failed</span>
+                            </span>
+                          )}
+                          {post.permalinkUrl && (
+                            <a
+                              href={post.permalinkUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              aria-label={`Open Reel on ${post.pageName}`}
+                              className="inline-flex items-center gap-1 text-[#1D4ED8] font-medium hover:underline"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                            </a>
+                          )}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            )}
+          </section>
+
           {/* Real comparison chart across selected pages */}
           {chartData.items.length > 0 && (
-            <section className="rounded-xl border border-[#E2E8F0] bg-white p-6">
+            <section className="rounded-xl border border-[#E2E8F0] bg-white p-5 sm:p-6">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-6">
                 <div>
                   <h2 className="font-display text-base font-semibold text-[#0B1220]">
@@ -471,13 +968,14 @@ export function AnalyticsSection({
                 <div
                   role="group"
                   aria-label="Chart metric"
-                  className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#EEF3F8] self-start"
+                  className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#EEF3F8] self-start overflow-x-auto max-w-full"
                 >
                   {(
                     [
                       ['views30d', 'Views'],
-                      ['reach30d', 'Reach'],
+                      ['reach30d', 'Viewers'],
                       ['followers', 'Followers'],
+                      ['engagementRate', 'Eng. %'],
                     ] as [ChartMetric, string][]
                   ).map(([metric, label]) => {
                     const active = chartMetric === metric;
@@ -502,7 +1000,7 @@ export function AnalyticsSection({
               <div className="space-y-3.5">
                 {chartData.items.map((pg) => {
                   const val = pg[chartMetric];
-                  const pct = Math.max(2, Math.round((val / chartData.maxVal) * 100));
+                  const pct = val > 0 ? Math.max(2, Math.round((val / chartData.maxVal) * 100)) : 0;
                   const barColor =
                     pg.status === 'active'
                       ? 'bg-[#1D4ED8]'
@@ -511,24 +1009,31 @@ export function AnalyticsSection({
                       : 'bg-[#DC2626]';
                   return (
                     <div key={pg.id} className="grid grid-cols-12 items-center gap-3">
-                      <div className="col-span-4 sm:col-span-3 min-w-0">
-                        <p className="text-xs font-semibold text-[#0B1220] truncate">
-                          {pg.name}
-                        </p>
-                        <p className="text-[11px] text-[#64748B] truncate">
-                          {accountNameById.get(pg.accountId)?.name ?? 'Account'}
-                        </p>
+                      <div className="col-span-5 sm:col-span-4 min-w-0 flex items-center gap-2">
+                        <PageAvatar name={pg.name} pictureUrl={pg.pictureUrl} size="sm" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-[#0B1220] truncate">
+                            {pg.name}
+                          </p>
+                          <p className="text-[11px] text-[#64748B] truncate">
+                            {accountNameById.get(pg.accountId)?.name ?? 'Account'}
+                          </p>
+                        </div>
                       </div>
-                      <div className="col-span-6 sm:col-span-7">
+                      <div className="col-span-5 sm:col-span-6">
                         <div className="h-2.5 w-full rounded-full bg-[#EEF3F8] overflow-hidden">
-                          <div
-                            className={`h-full w-full origin-left rounded-full transition-transform duration-300 ${barColor}`}
-                            style={{ transform: `scaleX(${pct / 100})` }}
-                          />
+                          {pct > 0 && (
+                            <div
+                              className={`h-full w-full origin-left rounded-full transition-transform duration-300 ${barColor}`}
+                              style={{ transform: `scaleX(${pct / 100})` }}
+                            />
+                          )}
                         </div>
                       </div>
                       <div className="col-span-2 text-right font-mono text-xs text-[#0B1220] tabular-nums whitespace-nowrap">
-                        {formatCompact(val)}
+                        {chartMetric === 'engagementRate'
+                          ? `${val.toFixed(1)}%`
+                          : formatCompact(val)}
                       </div>
                     </div>
                   );
@@ -537,7 +1042,7 @@ export function AnalyticsSection({
             </section>
           )}
 
-          {/* Detailed Pages Table */}
+          {/* Detailed Sortable Pages Table */}
           <div className="rounded-xl border border-[#E2E8F0] bg-white overflow-hidden">
             {scopedPages.length === 0 ? (
               <div className="py-12 px-6 text-center">
@@ -545,7 +1050,7 @@ export function AnalyticsSection({
                   No pages match these filters
                 </p>
                 <p className="mt-1 text-xs text-[#64748B]">
-                  Adjust your account scope, status filter, or search text.
+                  Adjust your account scope, status filter, tag filter, or search text.
                 </p>
               </div>
             ) : (
@@ -553,14 +1058,68 @@ export function AnalyticsSection({
                 <table className="w-full text-left border-collapse">
                   <thead>
                     <tr className="border-b border-[#E2E8F0] bg-[#F7F9FC] text-xs font-medium text-[#526075]">
-                      <th className="py-3 px-5">Page</th>
+                      <th className="py-3 px-5">
+                        <button
+                          type="button"
+                          onClick={() => handleSort('name')}
+                          className="inline-flex items-center gap-1 hover:text-[#0B1220]"
+                        >
+                          <span>Page</span>
+                          <SortIcon column="name" activeKey={sortKey} dir={sortDir} />
+                        </button>
+                      </th>
                       <th className="py-3 px-4">Account</th>
                       <th className="py-3 px-4">Status</th>
-                      <th className="py-3 px-4 text-right">Followers</th>
-                      <th className="py-3 px-4 text-right">30d Reach</th>
-                      <th className="py-3 px-4 text-right">30d Views</th>
-                      <th className="py-3 px-4 text-right">Eng.</th>
-                      <th className="py-3 px-4 text-right">Reels</th>
+                      <th className="py-3 px-4 text-right">
+                        <button
+                          type="button"
+                          onClick={() => handleSort('followers')}
+                          className="inline-flex items-center gap-1 hover:text-[#0B1220] ml-auto"
+                        >
+                          <span>Followers</span>
+                          <SortIcon column="followers" activeKey={sortKey} dir={sortDir} />
+                        </button>
+                      </th>
+                      <th className="py-3 px-4 text-right">
+                        <button
+                          type="button"
+                          onClick={() => handleSort('reach30d')}
+                          className="inline-flex items-center gap-1 hover:text-[#0B1220] ml-auto"
+                        >
+                          <span>28d Viewers</span>
+                          <SortIcon column="reach30d" activeKey={sortKey} dir={sortDir} />
+                        </button>
+                      </th>
+                      <th className="py-3 px-4 text-right">
+                        <button
+                          type="button"
+                          onClick={() => handleSort('views30d')}
+                          className="inline-flex items-center gap-1 hover:text-[#0B1220] ml-auto"
+                        >
+                          <span>28d Views</span>
+                          <SortIcon column="views30d" activeKey={sortKey} dir={sortDir} />
+                        </button>
+                      </th>
+                      <th className="py-3 px-4 text-right">
+                        <button
+                          type="button"
+                          onClick={() => handleSort('engagementRate')}
+                          className="inline-flex items-center gap-1 hover:text-[#0B1220] ml-auto"
+                        >
+                          <span>Eng.</span>
+                          <SortIcon column="engagementRate" activeKey={sortKey} dir={sortDir} />
+                        </button>
+                      </th>
+                      <th className="py-3 px-4 text-right">
+                        <button
+                          type="button"
+                          onClick={() => handleSort('reelsCount')}
+                          className="inline-flex items-center gap-1 hover:text-[#0B1220] ml-auto"
+                        >
+                          <span>Reels</span>
+                          <SortIcon column="reelsCount" activeKey={sortKey} dir={sortDir} />
+                        </button>
+                      </th>
                       <th className="py-3 px-4 text-right">Synced</th>
                       <th className="py-3 px-5 text-right">Edit</th>
                     </tr>
@@ -669,6 +1228,15 @@ export function AnalyticsSection({
             </div>
 
             <form onSubmit={handleSaveEdit} className="space-y-4">
+              {editError && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-[#B91C1C]/20 bg-[#FEF2F2] px-3 py-2 text-xs text-[#B91C1C]"
+                >
+                  {editError}
+                </div>
+              )}
+
               <div>
                 <label
                   htmlFor="edit-pg-status"
@@ -719,7 +1287,7 @@ export function AnalyticsSection({
                 </div>
                 <div>
                   <label htmlFor="ep-reach" className="block text-[11px] text-[#526075] mb-1">
-                    30d Reach
+                    28d Viewers
                   </label>
                   <input
                     id="ep-reach"
@@ -732,7 +1300,7 @@ export function AnalyticsSection({
                 </div>
                 <div>
                   <label htmlFor="ep-views" className="block text-[11px] text-[#526075] mb-1">
-                    30d Views
+                    28d Views
                   </label>
                   <input
                     id="ep-views"
