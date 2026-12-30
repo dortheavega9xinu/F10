@@ -1947,6 +1947,588 @@ export function createMetaApiApp(): express.Express {
     }
   );
 
+  // Fetch an individual Page's Reels and published posts with views, engagement & restrictions
+  type PagePostRestrictionStatus =
+    | 'none'
+    | 'restricted'
+    | 'copyright'
+    | 'hidden'
+    | 'draft'
+    | 'processing'
+    | 'error';
+
+  interface NormalizedPagePostItem {
+    id: string;
+    type: 'reel' | 'video' | 'post';
+    caption: string;
+    createdTime: string;
+    thumbnailUrl?: string;
+    permalinkUrl?: string;
+    durationSec?: number;
+    views: number | null;
+    viewsLabel?: string;
+    likes: number | null;
+    comments: number | null;
+    shares: number | null;
+    isPublished: boolean;
+    isHidden: boolean;
+    isExpired: boolean;
+    restrictionStatus: PagePostRestrictionStatus;
+    restrictions: string[];
+  }
+
+  function sanitizeGraphCursor(raw: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > 600) return null;
+    if (!/^[A-Za-z0-9._\-=:+/]+$/.test(trimmed)) return null;
+    return trimmed;
+  }
+
+  function sanitizeSafeHttpsUrl(raw: unknown, maxLen = 1000): string | undefined {
+    if (typeof raw !== 'string') return undefined;
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith('https://') || trimmed.length > maxLen) return undefined;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'https:') return undefined;
+      return parsed.toString();
+    } catch {
+      return undefined;
+    }
+  }
+
+  function parseNumericSummaryCount(raw: unknown): number | null {
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return Math.max(0, Math.round(raw));
+    }
+    if (raw && typeof raw === 'object') {
+      const rec = raw as { summary?: { total_count?: unknown }; count?: unknown };
+      if (typeof rec.summary?.total_count === 'number' && Number.isFinite(rec.summary.total_count)) {
+        return Math.max(0, Math.round(rec.summary.total_count));
+      }
+      if (typeof rec.count === 'number' && Number.isFinite(rec.count)) {
+        return Math.max(0, Math.round(rec.count));
+      }
+    }
+    return null;
+  }
+
+  function extractReelStatusRestrictions(statusObj: unknown): {
+    restrictionStatus: PagePostRestrictionStatus;
+    restrictions: string[];
+    isPublished: boolean;
+  } {
+    const restrictions: string[] = [];
+    let isPublished = true;
+    let severity: PagePostRestrictionStatus = 'none';
+
+    const bump = (next: PagePostRestrictionStatus) => {
+      const rank: Record<PagePostRestrictionStatus, number> = {
+        none: 0,
+        processing: 1,
+        draft: 2,
+        hidden: 3,
+        restricted: 4,
+        copyright: 5,
+        error: 6,
+      };
+      if (rank[next] > rank[severity]) severity = next;
+    };
+
+    if (statusObj && typeof statusObj === 'object') {
+      const st = statusObj as {
+        video_status?: string;
+        copyright_check_status?: { status?: string; matches_found?: boolean };
+        uploading_phase?: { status?: string; errors?: { message?: string }[] };
+        processing_phase?: { status?: string; errors?: { message?: string }[] };
+        publishing_phase?: {
+          status?: string;
+          publish_status?: string;
+          errors?: { message?: string }[];
+        };
+      };
+
+      const vs = typeof st.video_status === 'string' ? st.video_status.toLowerCase() : '';
+      if (vs === 'processing') {
+        restrictions.push('Processing on Facebook');
+        bump('processing');
+      } else if (vs === 'expired') {
+        restrictions.push('Video expired on Facebook');
+        bump('restricted');
+      } else if (vs === 'error') {
+        restrictions.push('Video processing error');
+        bump('error');
+      }
+
+      if (st.copyright_check_status?.matches_found === true) {
+        restrictions.push('Copyright match detected');
+        bump('copyright');
+      }
+
+      const pubPhaseStatus = String(st.publishing_phase?.publish_status ?? '').toLowerCase();
+      if (pubPhaseStatus === 'draft') {
+        isPublished = false;
+        restrictions.push('Saved as draft (not public)');
+        bump('draft');
+      } else if (pubPhaseStatus === 'scheduled') {
+        isPublished = false;
+        restrictions.push('Scheduled (not published yet)');
+        bump('draft');
+      } else if (pubPhaseStatus === 'error') {
+        isPublished = false;
+        restrictions.push('Publishing failed');
+        bump('error');
+      }
+
+      const phaseErrors = [
+        ...(Array.isArray(st.uploading_phase?.errors) ? st.uploading_phase.errors : []),
+        ...(Array.isArray(st.processing_phase?.errors) ? st.processing_phase.errors : []),
+        ...(Array.isArray(st.publishing_phase?.errors) ? st.publishing_phase.errors : []),
+      ];
+      for (const err of phaseErrors.slice(0, 2)) {
+        if (err && typeof err.message === 'string' && err.message.trim()) {
+          restrictions.push(err.message.trim().slice(0, 140));
+          bump('error');
+        }
+      }
+    }
+
+    return { restrictionStatus: severity, restrictions, isPublished };
+  }
+
+  async function fetchVideoViews(
+    videoId: string,
+    pageToken: string
+  ): Promise<{ views: number | null; label?: string }> {
+    const res = await fetchGraphJson<InsightsListResponse>(
+      `/${encodeURIComponent(videoId)}/video_insights?metric=blue_reels_play_count,fb_reels_total_plays,total_video_views`,
+      pageToken
+    );
+
+    if (res.ok && Array.isArray(res.data.data)) {
+      let best: { views: number; label: string } | null = null;
+      for (const metric of res.data.data) {
+        const val = extractLatestInsightNumber(metric);
+        if (val === null) continue;
+        const label =
+          metric.name === 'fb_reels_total_plays'
+            ? 'Total plays'
+            : metric.name === 'blue_reels_play_count'
+            ? 'Plays'
+            : 'Views';
+        if (!best || val > best.views) {
+          best = { views: val, label };
+        }
+      }
+      if (best) return best;
+    }
+
+    // Fallback individually in case one metric name is rejected for this video type
+    const fallbackMetrics: [string, string][] = [
+      ['blue_reels_play_count', 'Plays'],
+      ['total_video_views', 'Views'],
+    ];
+    for (const [metric, label] of fallbackMetrics) {
+      const single = await fetchGraphJson<InsightsListResponse>(
+        `/${encodeURIComponent(videoId)}/video_insights?metric=${metric}`,
+        pageToken
+      );
+      if (single.ok && Array.isArray(single.data.data)) {
+        const entry = single.data.data.find((m) => m.name === metric);
+        const val = extractLatestInsightNumber(entry);
+        if (val !== null) return { views: val, label };
+      }
+    }
+
+    return { views: null };
+  }
+
+  async function fetchPostViews(
+    postId: string,
+    pageToken: string
+  ): Promise<{ views: number | null; label?: string }> {
+    const res = await fetchGraphJson<InsightsListResponse>(
+      `/${encodeURIComponent(postId)}/insights?metric=post_media_view,post_total_media_view_unique`,
+      pageToken
+    );
+
+    if (res.ok && Array.isArray(res.data.data)) {
+      const mediaView = extractLatestInsightNumber(
+        res.data.data.find((m) => m.name === 'post_media_view')
+      );
+      if (mediaView !== null) return { views: mediaView, label: 'Views' };
+      const uniqueView = extractLatestInsightNumber(
+        res.data.data.find((m) => m.name === 'post_total_media_view_unique')
+      );
+      if (uniqueView !== null) return { views: uniqueView, label: 'Viewers' };
+    }
+
+    const fallbackMetrics: [string, string][] = [
+      ['post_media_view', 'Views'],
+      ['post_total_media_view_unique', 'Viewers'],
+      ['post_video_views', 'Video views'],
+    ];
+    for (const [metric, label] of fallbackMetrics) {
+      const single = await fetchGraphJson<InsightsListResponse>(
+        `/${encodeURIComponent(postId)}/insights?metric=${metric}`,
+        pageToken
+      );
+      if (single.ok && Array.isArray(single.data.data)) {
+        const entry = single.data.data.find((m) => m.name === metric);
+        const val = extractLatestInsightNumber(entry);
+        if (val !== null) return { views: val, label };
+      }
+    }
+
+    return { views: null };
+  }
+
+  app.post(
+    '/api/meta/page-posts',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.uid as string;
+      const fbUserId = isValidMetaId(req.body?.fbUserId);
+      const pageId = isValidMetaPageId(req.body?.fbPageId);
+      if (!pageId) {
+        res.status(400).json({ error: 'Invalid Facebook Page ID.' });
+        return;
+      }
+
+      const rawFilter = req.body?.filter;
+      const filter: 'all' | 'reels' | 'posts' =
+        rawFilter === 'reels' || rawFilter === 'posts' ? rawFilter : 'all';
+      const rawLimit = Number(req.body?.limit);
+      const limit = Number.isFinite(rawLimit)
+        ? Math.max(1, Math.min(50, Math.round(rawLimit)))
+        : 25;
+      const reelsCursor = sanitizeGraphCursor(req.body?.reelsCursor);
+      const postsCursor = sanitizeGraphCursor(req.body?.postsCursor);
+
+      let accessToken: string | null = null;
+      if (fbUserId) {
+        sweepExpiredAccountTokens();
+        const cached = accountTokenVault.get(`${uid}:${fbUserId}`);
+        if (cached && cached.uid === uid) {
+          accessToken = cached.accessToken;
+        } else {
+          const unsealed = unsealMetaToken(uid, fbUserId, req.body?.sealedToken);
+          if (unsealed) {
+            cacheAccountToken(uid, fbUserId, unsealed);
+            accessToken = unsealed;
+          }
+        }
+      }
+
+      if (!accessToken) {
+        res.status(401).json({
+          tokenIssue: true,
+          error:
+            'No active stored token found for this account. Reconnect this account in Accounts to inspect Page posts.',
+        });
+        return;
+      }
+
+      // Resolve Page Access Token
+      let pageAccessToken: string | null = null;
+      let pageName = 'Facebook Page';
+      const directPageRes = await fetchGraphJson<{
+        id?: string;
+        name?: string;
+        access_token?: string;
+      }>(`/${pageId}?fields=id,name,access_token`, accessToken);
+
+      if (directPageRes.ok && directPageRes.data.access_token) {
+        pageAccessToken = directPageRes.data.access_token;
+        pageName = String(directPageRes.data.name ?? pageName).slice(0, 120);
+      } else {
+        const mePageRes = await fetchGraphJson<{ id?: string; name?: string }>(
+          '/me?fields=id,name',
+          accessToken
+        );
+        if (mePageRes.ok && String(mePageRes.data.id ?? '') === pageId) {
+          pageAccessToken = accessToken;
+          pageName = String(mePageRes.data.name ?? pageName).slice(0, 120);
+        } else {
+          const isTokenErr = !directPageRes.ok && isMetaTokenIssueCode(directPageRes.code);
+          if (isTokenErr && fbUserId) {
+            accountTokenVault.delete(`${uid}:${fbUserId}`);
+          }
+          res.status(isTokenErr ? 401 : 400).json({
+            tokenIssue: isTokenErr || directPageRes.ok,
+            error: directPageRes.ok
+              ? 'Could not retrieve a Page access token for this Page.'
+              : directPageRes.message,
+          });
+          return;
+        }
+      }
+
+      const warnings: string[] = [];
+      let nextReelsCursor: string | null = null;
+      let nextPostsCursor: string | null = null;
+
+      type RawReelItem = {
+        id?: string;
+        description?: string;
+        created_time?: string;
+        permalink_url?: string;
+        picture?: string;
+        length?: number;
+        views?: number;
+        status?: unknown;
+        likes?: unknown;
+        comments?: unknown;
+      };
+      type RawPostItem = {
+        id?: string;
+        message?: string;
+        story?: string;
+        created_time?: string;
+        permalink_url?: string;
+        full_picture?: string;
+        is_published?: boolean;
+        is_hidden?: boolean;
+        is_expired?: boolean;
+        status_type?: string;
+        likes?: unknown;
+        comments?: unknown;
+        shares?: { count?: number };
+        attachments?: {
+          data?: {
+            type?: string;
+            media_type?: string;
+            title?: string;
+            target?: { id?: string };
+          }[];
+        };
+      };
+
+      const fetchReelsList = async (): Promise<RawReelItem[]> => {
+        if (filter === 'posts') return [];
+        if (reelsCursor === null && (req.body?.reelsCursor === '' || req.body?.reelsDone === true)) {
+          return [];
+        }
+        const afterPart = reelsCursor ? `&after=${encodeURIComponent(reelsCursor)}` : '';
+        const primaryFields =
+          'id,description,created_time,permalink_url,picture,length,status,views,likes.limit(0).summary(true),comments.limit(0).summary(true)';
+        const fallbackFields = 'id,description,created_time,permalink_url,picture,length,status';
+
+        let rRes = await fetchGraphJson<{
+          data?: RawReelItem[];
+          paging?: { cursors?: { after?: string }; next?: string };
+        }>(
+          `/${encodeURIComponent(pageId)}/video_reels?fields=${primaryFields}&limit=${limit}${afterPart}`,
+          pageAccessToken as string
+        );
+
+        if (!rRes.ok) {
+          rRes = await fetchGraphJson<{
+            data?: RawReelItem[];
+            paging?: { cursors?: { after?: string }; next?: string };
+          }>(
+            `/${encodeURIComponent(pageId)}/video_reels?fields=${fallbackFields}&limit=${limit}${afterPart}`,
+            pageAccessToken as string
+          );
+        }
+
+        if (!rRes.ok) {
+          warnings.push(`Could not load Reels: ${rRes.message}`);
+          return [];
+        }
+
+        if (rRes.data.paging?.next && rRes.data.paging?.cursors?.after) {
+          nextReelsCursor = sanitizeGraphCursor(rRes.data.paging.cursors.after);
+        }
+        return Array.isArray(rRes.data.data) ? rRes.data.data : [];
+      };
+
+      const fetchPostsList = async (): Promise<RawPostItem[]> => {
+        if (filter === 'reels') return [];
+        if (postsCursor === null && (req.body?.postsCursor === '' || req.body?.postsDone === true)) {
+          return [];
+        }
+        const afterPart = postsCursor ? `&after=${encodeURIComponent(postsCursor)}` : '';
+        const primaryFields =
+          'id,message,story,created_time,permalink_url,full_picture,is_published,is_hidden,is_expired,status_type,likes.limit(0).summary(true),comments.limit(0).summary(true),shares,attachments{type,media_type,title,target{id}}';
+        const fallbackFields =
+          'id,message,story,created_time,permalink_url,full_picture,is_published,is_hidden,is_expired,status_type';
+
+        let pRes = await fetchGraphJson<{
+          data?: RawPostItem[];
+          paging?: { cursors?: { after?: string }; next?: string };
+        }>(
+          `/${encodeURIComponent(pageId)}/published_posts?fields=${primaryFields}&limit=${limit}${afterPart}`,
+          pageAccessToken as string
+        );
+
+        if (!pRes.ok) {
+          pRes = await fetchGraphJson<{
+            data?: RawPostItem[];
+            paging?: { cursors?: { after?: string }; next?: string };
+          }>(
+            `/${encodeURIComponent(pageId)}/published_posts?fields=${fallbackFields}&limit=${limit}${afterPart}`,
+            pageAccessToken as string
+          );
+        }
+
+        if (!pRes.ok) {
+          warnings.push(`Could not load Page posts: ${pRes.message}`);
+          return [];
+        }
+
+        if (pRes.data.paging?.next && pRes.data.paging?.cursors?.after) {
+          nextPostsCursor = sanitizeGraphCursor(pRes.data.paging.cursors.after);
+        }
+        return Array.isArray(pRes.data.data) ? pRes.data.data : [];
+      };
+
+      const [rawReels, rawPosts] = await Promise.all([fetchReelsList(), fetchPostsList()]);
+
+      // Normalize Reels with views & restriction status
+      const reelIds = new Set<string>();
+      const normalizedReels = await mapWithConcurrency(
+        rawReels.filter((r) => Boolean(r && r.id)),
+        6,
+        async (r): Promise<NormalizedPagePostItem> => {
+          const rid = String(r.id);
+          reelIds.add(rid);
+          const statusInfo = extractReelStatusRestrictions(r.status);
+          let views: number | null =
+            typeof r.views === 'number' && Number.isFinite(r.views)
+              ? Math.max(0, Math.round(r.views))
+              : null;
+          let viewsLabel: string | undefined = views !== null ? 'Views' : undefined;
+
+          if (views === null) {
+            const vRes = await fetchVideoViews(rid, pageAccessToken as string);
+            views = vRes.views;
+            viewsLabel = vRes.label;
+          }
+
+          return {
+            id: rid,
+            type: 'reel',
+            caption: String(r.description ?? '').trim().slice(0, 400),
+            createdTime: typeof r.created_time === 'string' ? r.created_time : '',
+            thumbnailUrl: sanitizeSafeHttpsUrl(r.picture),
+            permalinkUrl: extractSafePermalink(r.permalink_url),
+            durationSec:
+              typeof r.length === 'number' && Number.isFinite(r.length)
+                ? Math.max(0, Math.round(r.length))
+                : undefined,
+            views,
+            viewsLabel,
+            likes: parseNumericSummaryCount(r.likes),
+            comments: parseNumericSummaryCount(r.comments),
+            shares: null,
+            isPublished: statusInfo.isPublished,
+            isHidden: false,
+            isExpired: false,
+            restrictionStatus: statusInfo.restrictionStatus,
+            restrictions: statusInfo.restrictions,
+          };
+        }
+      );
+
+      // Deduplicate feed posts that correspond to an already-fetched Reel
+      const filteredRawPosts = rawPosts.filter((p) => {
+        if (!p || !p.id) return false;
+        const targetId = p.attachments?.data?.[0]?.target?.id;
+        if (targetId && reelIds.has(String(targetId))) return false;
+        return true;
+      });
+
+      const normalizedPosts = await mapWithConcurrency(
+        filteredRawPosts,
+        6,
+        async (p): Promise<NormalizedPagePostItem> => {
+          const pid = String(p.id);
+          const attachment = p.attachments?.data?.[0];
+          const mediaType = String(attachment?.media_type ?? attachment?.type ?? '').toLowerCase();
+          const isVideo =
+            mediaType.includes('video') ||
+            String(p.status_type ?? '').toLowerCase().includes('video');
+
+          const isPublished = p.is_published !== false;
+          const isHidden = p.is_hidden === true;
+          const isExpired = p.is_expired === true;
+
+          const restrictions: string[] = [];
+          let restrictionStatus: PagePostRestrictionStatus = 'none';
+          if (isExpired) {
+            restrictions.push('Post has expired');
+            restrictionStatus = 'restricted';
+          }
+          if (isHidden) {
+            restrictions.push('Hidden from Page timeline');
+            if (restrictionStatus === 'none') restrictionStatus = 'hidden';
+          }
+          if (!isPublished) {
+            restrictions.push('Unpublished / Draft');
+            if (restrictionStatus === 'none') restrictionStatus = 'draft';
+          }
+
+          let viewsRes = await fetchPostViews(pid, pageAccessToken as string);
+          if (viewsRes.views === null && isVideo && attachment?.target?.id) {
+            viewsRes = await fetchVideoViews(String(attachment.target.id), pageAccessToken as string);
+          }
+
+          const caption = String(p.message ?? p.story ?? attachment?.title ?? '')
+            .trim()
+            .slice(0, 400);
+
+          return {
+            id: pid,
+            type: isVideo ? 'video' : 'post',
+            caption,
+            createdTime: typeof p.created_time === 'string' ? p.created_time : '',
+            thumbnailUrl: sanitizeSafeHttpsUrl(p.full_picture),
+            permalinkUrl: extractSafePermalink(p.permalink_url),
+            views: viewsRes.views,
+            viewsLabel: viewsRes.label,
+            likes: parseNumericSummaryCount(p.likes),
+            comments: parseNumericSummaryCount(p.comments),
+            shares:
+              typeof p.shares?.count === 'number' && Number.isFinite(p.shares.count)
+                ? Math.max(0, Math.round(p.shares.count))
+                : null,
+            isPublished,
+            isHidden,
+            isExpired,
+            restrictionStatus,
+            restrictions,
+          };
+        }
+      );
+
+      const items = [...normalizedReels, ...normalizedPosts].sort((a, b) => {
+        const ta = a.createdTime ? Date.parse(a.createdTime) : 0;
+        const tb = b.createdTime ? Date.parse(b.createdTime) : 0;
+        return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
+      });
+
+      const missingViewsCount = items.filter((i) => i.views === null).length;
+      if (items.length > 0 && missingViewsCount === items.length) {
+        warnings.push(
+          'View metrics could not be read from Meta for these posts. Ensure your token includes read_insights and pages_read_engagement permissions.'
+        );
+      }
+
+      res.json({
+        ok: true,
+        pageId,
+        pageName,
+        items,
+        nextReelsCursor,
+        nextPostsCursor,
+        hasMore: Boolean(nextReelsCursor || nextPostsCursor),
+        warnings,
+      });
+    }
+  );
+
   // Return JSON 404 for unknown API paths instead of falling through to SPA HTML
   app.all('/api/*', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'API endpoint not found.' });

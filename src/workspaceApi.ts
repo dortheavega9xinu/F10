@@ -1858,3 +1858,131 @@ export async function pruneOldReelPosts(userId: string): Promise<number> {
   }
 }
 
+export type MetaPagePostType = 'reel' | 'video' | 'post';
+export type MetaPagePostRestrictionStatus =
+  | 'none'
+  | 'restricted'
+  | 'copyright'
+  | 'hidden'
+  | 'draft'
+  | 'processing'
+  | 'error';
+
+export type MetaPagePostsFilter = 'all' | 'reels' | 'posts';
+
+export interface MetaPagePostItem {
+  id: string;
+  type: MetaPagePostType;
+  caption: string;
+  createdTime: string;
+  thumbnailUrl?: string;
+  permalinkUrl?: string;
+  durationSec?: number;
+  views: number | null;
+  viewsLabel?: string;
+  likes: number | null;
+  comments: number | null;
+  shares: number | null;
+  isPublished: boolean;
+  isHidden: boolean;
+  isExpired: boolean;
+  restrictionStatus: MetaPagePostRestrictionStatus;
+  restrictions: string[];
+}
+
+export interface MetaPagePostsResponse {
+  ok: boolean;
+  pageId: string;
+  pageName: string;
+  items: MetaPagePostItem[];
+  nextReelsCursor: string | null;
+  nextPostsCursor: string | null;
+  hasMore: boolean;
+  warnings: string[];
+}
+
+const PAGE_POSTS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const pagePostsCache = new Map<string, { savedAt: number; data: MetaPagePostsResponse }>();
+
+export function clearMetaPagePostsCache(fbPageId?: string): void {
+  if (!fbPageId) {
+    pagePostsCache.clear();
+    return;
+  }
+  const prefix = `${fbPageId}:`;
+  for (const key of Array.from(pagePostsCache.keys())) {
+    if (key.startsWith(prefix)) pagePostsCache.delete(key);
+  }
+}
+
+export async function fetchMetaPagePosts(params: {
+  fbUserId: string;
+  fbPageId: string;
+  sealedToken?: string;
+  filter?: MetaPagePostsFilter;
+  limit?: number;
+  reelsCursor?: string | null;
+  postsCursor?: string | null;
+  reelsDone?: boolean;
+  postsDone?: boolean;
+  forceRefresh?: boolean;
+}): Promise<MetaPagePostsResponse> {
+  const filter = params.filter ?? 'all';
+  const isInitialPage = !params.reelsCursor && !params.postsCursor && !params.reelsDone && !params.postsDone;
+  const cacheKey = `${params.fbPageId}:${filter}`;
+
+  if (isInitialPage && !params.forceRefresh) {
+    const cached = pagePostsCache.get(cacheKey);
+    if (cached && Date.now() - cached.savedAt < PAGE_POSTS_CACHE_TTL_MS) {
+      return cached.data;
+    }
+  }
+
+  const idToken = await getFreshFirebaseIdToken();
+  const res = await fetch('/api/meta/page-posts', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      fbUserId: params.fbUserId,
+      fbPageId: params.fbPageId,
+      sealedToken: params.sealedToken,
+      filter,
+      limit: params.limit ?? 25,
+      ...(params.reelsCursor ? { reelsCursor: params.reelsCursor } : {}),
+      ...(params.postsCursor ? { postsCursor: params.postsCursor } : {}),
+      ...(params.reelsDone ? { reelsDone: true } : {}),
+      ...(params.postsDone ? { postsDone: true } : {}),
+    }),
+  });
+
+  let payload: unknown = null;
+  try {
+    payload = await res.json();
+  } catch {
+    payload = null;
+  }
+
+  if (!res.ok) {
+    const errBody = payload as { error?: string; tokenIssue?: boolean } | null;
+    const message =
+      errBody?.error || `Could not load Page posts (HTTP ${res.status}).`;
+    if (errBody?.tokenIssue) {
+      throw new MetaTokenError(message, true);
+    }
+    throw new Error(message);
+  }
+
+  const data = payload as MetaPagePostsResponse;
+  if (isInitialPage && data && Array.isArray(data.items)) {
+    // Keep cache bounded to 25 entries
+    if (pagePostsCache.size >= 25) {
+      const oldestKey = pagePostsCache.keys().next().value;
+      if (oldestKey) pagePostsCache.delete(oldestKey);
+    }
+    pagePostsCache.set(cacheKey, { savedAt: Date.now(), data });
+  }
+  return data;
+}

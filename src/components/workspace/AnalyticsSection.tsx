@@ -6,6 +6,7 @@ import {
   ArrowUpDown,
   CheckCircle2,
   ExternalLink,
+  Film,
   Link2,
   Loader2,
   PauseCircle,
@@ -19,6 +20,7 @@ import {
 } from 'lucide-react';
 import { CustomSelect, type SelectDotTone } from '../ui/CustomSelect';
 import { PageAvatar } from '../ui/PageAvatar';
+import { PagePostsPanel } from './PagePostsPanel';
 import {
   fetchReelPosts,
   MetaTokenError,
@@ -164,6 +166,9 @@ export function AnalyticsSection({
   const [editReels, setEditReels] = useState('0');
   const [savingEdit, setSavingEdit] = useState(false);
   const [editError, setEditError] = useState('');
+
+  // Individual Page Posts, Views & Restrictions Modal
+  const [inspectingPage, setInspectingPage] = useState<FbPage | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -1121,7 +1126,7 @@ export function AnalyticsSection({
                         </button>
                       </th>
                       <th className="py-3 px-4 text-right">Synced</th>
-                      <th className="py-3 px-5 text-right">Edit</th>
+                      <th className="py-3 px-5 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#E2E8F0] text-sm">
@@ -1133,16 +1138,22 @@ export function AnalyticsSection({
                           className="hover:bg-[#F7F9FC]/70 transition-colors"
                         >
                           <td className="py-3 px-5 whitespace-nowrap">
-                            <div className="flex items-center gap-2.5">
+                            <button
+                              type="button"
+                              onClick={() => setInspectingPage(pg)}
+                              className="flex items-center gap-2.5 text-left group"
+                            >
                               <PageAvatar name={pg.name} pictureUrl={pg.pictureUrl} size="sm" />
                               <div className="min-w-0">
-                                <p className="font-semibold text-[#0B1220]">{pg.name}</p>
+                                <p className="font-semibold text-[#0B1220] group-hover:text-[#1D4ED8] transition-colors">
+                                  {pg.name}
+                                </p>
                                 <p className="text-xs text-[#64748B]">
                                   {pg.handle ? `${pg.handle} · ` : ''}
                                   {pg.category}
                                 </p>
                               </div>
-                            </div>
+                            </button>
                           </td>
                           <td className="py-3 px-4 text-xs text-[#526075] whitespace-nowrap">
                             {parentAcc?.name ?? '—'}
@@ -1169,14 +1180,24 @@ export function AnalyticsSection({
                             {formatSynced(pg.lastSyncedAt)}
                           </td>
                           <td className="py-3 px-5 text-right whitespace-nowrap">
-                            <button
-                              type="button"
-                              aria-label={`Edit metrics for ${pg.name}`}
-                              onClick={() => openEditModal(pg)}
-                              className="w-8 h-8 inline-flex items-center justify-center rounded-md border border-[#E2E8F0] hover:bg-[#EEF3F8] text-[#526075] hover:text-[#0B1220]"
-                            >
-                              <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
-                            </button>
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setInspectingPage(pg)}
+                                className="min-h-[32px] px-2.5 inline-flex items-center gap-1.5 rounded-md border border-[#1D4ED8]/30 bg-[#EFF6FF] hover:bg-[#DBEAFE]/70 text-xs font-medium text-[#1D4ED8] transition-colors"
+                              >
+                                <Film className="w-3.5 h-3.5" aria-hidden="true" />
+                                <span>Posts</span>
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Edit metrics for ${pg.name}`}
+                                onClick={() => openEditModal(pg)}
+                                className="w-8 h-8 inline-flex items-center justify-center rounded-md border border-[#E2E8F0] hover:bg-[#EEF3F8] text-[#526075] hover:text-[#0B1220]"
+                              >
+                                <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -1186,8 +1207,67 @@ export function AnalyticsSection({
               </div>
             )}
           </div>
+
+          {/* Inline individual Page posts, views & restrictions panel in Single Page mode */}
+          {scope === 'page' && effectivePageId && (() => {
+            const activePg = pageById.get(effectivePageId);
+            if (!activePg) return null;
+            const acc = accountNameById.get(activePg.accountId);
+            const fbUserId = acc?.fbUserId ?? '';
+            const hasToken = Boolean(
+              fbUserId && (readyTokenHints.has(fbUserId) || sealedTokens.has(fbUserId))
+            );
+            return (
+              <PagePostsPanel
+                page={activePg}
+                account={acc}
+                sealedToken={fbUserId ? sealedTokens.get(fbUserId) : undefined}
+                hasStoredToken={hasToken}
+                onOpenAccounts={onOpenAccounts}
+                mode="inline"
+              />
+            );
+          })()}
         </>
       )}
+
+      {/* Per-Page Posts, Views & Restrictions Modal */}
+      {inspectingPage && (() => {
+        const acc = accountNameById.get(inspectingPage.accountId);
+        const fbUserId = acc?.fbUserId ?? '';
+        const hasToken = Boolean(
+          fbUserId && (readyTokenHints.has(fbUserId) || sealedTokens.has(fbUserId))
+        );
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`${inspectingPage.name} posts and restrictions`}
+            className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5"
+          >
+            <button
+              type="button"
+              aria-label="Close posts viewer"
+              onClick={() => setInspectingPage(null)}
+              className="fixed inset-0 bg-[#0B1220]/40 backdrop-blur-[2px]"
+            />
+            <div className="relative z-10 w-full max-w-[920px] anim-card-enter">
+              <PagePostsPanel
+                page={inspectingPage}
+                account={acc}
+                sealedToken={fbUserId ? sealedTokens.get(fbUserId) : undefined}
+                hasStoredToken={hasToken}
+                onOpenAccounts={() => {
+                  setInspectingPage(null);
+                  onOpenAccounts();
+                }}
+                mode="modal"
+                onClose={() => setInspectingPage(null)}
+              />
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Edit Page Stats & Status Modal */}
       {editingPage && (
