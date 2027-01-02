@@ -1,4 +1,5 @@
 import { useState, useMemo, useRef, useEffect, type DragEvent, type ChangeEvent } from 'react';
+import JSZip from 'jszip';
 import {
   AlertTriangle,
   ArrowDown,
@@ -9,6 +10,7 @@ import {
   ChevronRight,
   Clock,
   CloudUpload,
+  FileArchive,
   FileSpreadsheet,
   ImagePlus,
   Layers,
@@ -67,6 +69,9 @@ type ConfirmAction =
 
 const MAX_BATCH_IMAGES = 100;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
+const MAX_ZIP_FILE_BYTES = 350 * 1024 * 1024; // 350 MB max ZIP archive
+const MAX_ZIP_EXTRACTED_BYTES = 250 * 1024 * 1024; // Zip-bomb safety cap
+const MAX_CAPTION_FILE_BYTES = 2 * 1024 * 1024; // 2 MB max .csv/.txt file
 const MIN_LEAD_MS = 10 * 60 * 1000; // Strict 10-minute minimum lead time before posting
 const MAX_SCHEDULE_AHEAD_MS = 29 * 24 * 60 * 60 * 1000; // Safe inside Meta's 30-day API cap
 
@@ -123,75 +128,309 @@ function isSupportedImageFile(file: File): boolean {
   return lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.png') || lower.endsWith('.webp');
 }
 
+function isSupportedImageName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.png') || lower.endsWith('.webp');
+}
+
+function getImageMimeFromName(name: string): 'image/jpeg' | 'image/png' | 'image/webp' {
+  const lower = name.toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  return 'image/jpeg';
+}
+
+function isZipFile(file: File): boolean {
+  const t = file.type.trim().toLowerCase();
+  const lower = file.name.toLowerCase();
+  return (
+    lower.endsWith('.zip') ||
+    t === 'application/zip' ||
+    t === 'application/x-zip-compressed'
+  );
+}
+
+function getSafeZipBaseName(entryPath: string): string | null {
+  const normalized = entryPath.replace(/\\/g, '/');
+  if (
+    normalized.includes('..') ||
+    normalized.startsWith('__MACOSX/') ||
+    normalized.includes('/__MACOSX/')
+  ) {
+    return null;
+  }
+  const segments = normalized.split('/').filter(Boolean);
+  const base = segments[segments.length - 1];
+  if (!base || base.startsWith('.') || base.startsWith('._')) return null;
+  return base.slice(0, 140);
+}
+
+function getFileStem(fileName: string): string {
+  const dot = fileName.lastIndexOf('.');
+  return (dot > 0 ? fileName.slice(0, dot) : fileName).toLowerCase().trim();
+}
+
+/**
+ * Full RFC-4180 CSV row parser supporting quoted newlines and escaped quotes.
+ */
+function parseCsvRows(rawText: string): string[][] {
+  const text = rawText.replace(/^\uFEFF/, '');
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const next = text[i + 1];
+
+    if (inQuotes) {
+      if (ch === '"' && next === '"') {
+        field += '"';
+        i += 1;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(field.trim());
+      field = '';
+    } else if (ch === '\r' && next === '\n') {
+      row.push(field.trim());
+      if (row.some((c) => c.length > 0)) rows.push(row);
+      row = [];
+      field = '';
+      i += 1;
+    } else if (ch === '\n' || ch === '\r') {
+      row.push(field.trim());
+      if (row.some((c) => c.length > 0)) rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += ch;
+    }
+  }
+
+  row.push(field.trim());
+  if (row.some((c) => c.length > 0)) rows.push(row);
+  return rows;
+}
+
+/**
+ * Parse a .txt or .csv caption file into either a filename-to-caption map
+ * (for 2-column CSVs with filename + caption headers) or sequential 1-per-line captions.
+ */
+function parseSmartCaptions(
+  rawText: string,
+  fileName: string
+): { lines: string[]; byFileName: Map<string, string> } {
+  const byFileName = new Map<string, string>();
+  const isCsv = fileName.toLowerCase().endsWith('.csv');
+
+  if (isCsv) {
+    const rows = parseCsvRows(rawText);
+    if (rows.length === 0) return { lines: [], byFileName };
+
+    // Detect 2+ column CSV with filename + caption columns
+    const header = rows[0].map((h) => h.toLowerCase().trim());
+    const fileCol = header.findIndex((h) =>
+      /^(file|filename|file_name|image|image_name|photo|media|name)$/i.test(h)
+    );
+    const captionCol = header.findIndex((h) =>
+      /^(caption|captions|message|text|description|post caption|copy)$/i.test(h)
+    );
+
+    if (fileCol >= 0 && captionCol >= 0 && fileCol !== captionCol) {
+      const sequential: string[] = [];
+      for (let i = 1; i < rows.length; i++) {
+        const rawFile = (rows[i][fileCol] ?? '').replace(/\\/g, '/');
+        const base = rawFile.split('/').filter(Boolean).pop()?.toLowerCase().trim() || '';
+        const cap = (rows[i][captionCol] ?? '').slice(0, 2200);
+        if (cap) sequential.push(cap);
+        if (base && cap) {
+          byFileName.set(base, cap);
+          byFileName.set(getFileStem(base), cap);
+        }
+      }
+      return { lines: sequential, byFileName };
+    }
+
+    // Single-column / headerless CSV: take first column (or captionCol if present)
+    const targetCol = captionCol >= 0 ? captionCol : 0;
+    let lines = rows.map((r) => (r[targetCol] ?? '').trim()).filter((l) => l.length > 0);
+    if (
+      lines.length > 1 &&
+      /^(caption|captions|message|text|post caption|description)$/i.test(lines[0])
+    ) {
+      lines = lines.slice(1);
+    }
+    return { lines: lines.map((l) => l.slice(0, 2200)), byFileName };
+  }
+
+  let lines = rawText
+    .replace(/^\uFEFF/, '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+  if (
+    lines.length > 1 &&
+    /^(caption|captions|message|text|post caption|description)$/i.test(lines[0])
+  ) {
+    lines = lines.slice(1);
+  }
+  return { lines: lines.map((l) => l.slice(0, 2200)), byFileName };
+}
+
 /**
  * Parse a .txt or .csv caption file into 1 caption per line/row.
  * Handles UTF-8 BOM, CRLF/LF, quoted CSV fields, and skips an optional "caption" header row.
  */
 function parseCaptionFile(rawText: string, fileName: string): string[] {
-  const text = rawText.replace(/^\uFEFF/, '');
-  const isCsv = fileName.toLowerCase().endsWith('.csv');
+  return parseSmartCaptions(rawText, fileName).lines;
+}
 
-  let lines: string[];
-  if (isCsv) {
-    // Minimal RFC-4180 aware parser extracting column 1 (or joining if single line)
-    const rows: string[] = [];
-    let current = '';
-    let inQuotes = false;
-    let skipRestOfRow = false;
+async function extractZipBundle(
+  zipFile: File,
+  remainingSlots: number
+): Promise<{
+  items: Array<{ file: File; caption: string }>;
+  rejected: string[];
+  captionSourceName: string;
+  captionCount: number;
+}> {
+  if (zipFile.size > MAX_ZIP_FILE_BYTES) {
+    throw new Error(`${zipFile.name} exceeds the 350 MB ZIP upload limit.`);
+  }
 
-    for (let i = 0; i < text.length; i++) {
-      const ch = text[i];
-      const next = text[i + 1];
+  const zip = await JSZip.loadAsync(zipFile);
+  const imageEntries: Array<{ baseName: string; entry: JSZip.JSZipObject }> = [];
+  const captionEntries: Array<{ baseName: string; entry: JSZip.JSZipObject }> = [];
 
-      if (inQuotes) {
-        if (ch === '"' && next === '"') {
-          if (!skipRestOfRow) current += '"';
-          i += 1;
-        } else if (ch === '"') {
-          inQuotes = false;
-        } else {
-          if (!skipRestOfRow) current += ch;
-        }
-      } else {
-        if (ch === '"') {
-          inQuotes = true;
-        } else if (ch === ',') {
-          // Only take the first column for caption text
-          skipRestOfRow = true;
-        } else if (ch === '\r' && next === '\n') {
-          rows.push(current.trim());
-          current = '';
-          skipRestOfRow = false;
-          i += 1;
-        } else if (ch === '\n' || ch === '\r') {
-          rows.push(current.trim());
-          current = '';
-          skipRestOfRow = false;
-        } else {
-          if (!skipRestOfRow) current += ch;
-        }
+  zip.forEach((relativePath, entry) => {
+    if (entry.dir) return;
+    const baseName = getSafeZipBaseName(relativePath);
+    if (!baseName) return;
+    const lower = baseName.toLowerCase();
+    if (isSupportedImageName(lower)) {
+      imageEntries.push({ baseName, entry });
+    } else if (lower.endsWith('.csv') || lower.endsWith('.txt')) {
+      captionEntries.push({ baseName, entry });
+    }
+  });
+
+  // Natural sort so 1.jpg, 2.jpg, ..., 10.jpg stay in correct numeric order
+  imageEntries.sort((a, b) =>
+    a.baseName.localeCompare(b.baseName, undefined, { numeric: true, sensitivity: 'base' })
+  );
+
+  const imageStems = new Set(imageEntries.map((img) => getFileStem(img.baseName)));
+
+  // Detect master caption file (.csv/.txt) vs per-image sidecar .txt files
+  const sidecarEntries = new Map<string, JSZip.JSZipObject>();
+  const masterCandidates: Array<{ baseName: string; entry: JSZip.JSZipObject }> = [];
+
+  for (const cap of captionEntries) {
+    const stem = getFileStem(cap.baseName);
+    const isTxt = cap.baseName.toLowerCase().endsWith('.txt');
+    if (isTxt && imageStems.has(stem) && captionEntries.length > 1) {
+      sidecarEntries.set(stem, cap.entry);
+    } else {
+      masterCandidates.push(cap);
+    }
+  }
+
+  // Prefer files named like "captions.csv" / "captions.txt", then .csv before .txt
+  masterCandidates.sort((a, b) => {
+    const score = (name: string) => {
+      const lower = name.toLowerCase();
+      let s = 0;
+      if (/(caption|message|copy|post|text)/.test(lower)) s += 10;
+      if (lower.endsWith('.csv')) s += 3;
+      return s;
+    };
+    return score(b.baseName) - score(a.baseName);
+  });
+
+  let parsedMaster: { lines: string[]; byFileName: Map<string, string> } | null = null;
+  let captionSourceName = '';
+  let captionCount = 0;
+  let extractedBytes = 0;
+
+  if (masterCandidates.length > 0) {
+    const chosen = masterCandidates[0];
+    const bytes = await chosen.entry.async('uint8array');
+    if (bytes.byteLength <= MAX_CAPTION_FILE_BYTES) {
+      extractedBytes += bytes.byteLength;
+      const text = new TextDecoder('utf-8').decode(bytes);
+      const parsed = parseSmartCaptions(text, chosen.baseName);
+      if (parsed.lines.length > 0 || parsed.byFileName.size > 0) {
+        parsedMaster = parsed;
+        captionSourceName = chosen.baseName;
       }
     }
-    if (current.trim() || rows.length > 0) {
-      rows.push(current.trim());
+  }
+
+  const rejected: string[] = [];
+  const extractedItems: Array<{ file: File; caption: string }> = [];
+
+  for (let i = 0; i < imageEntries.length; i++) {
+    if (extractedItems.length >= remainingSlots) {
+      rejected.push(`Batch limit of ${MAX_BATCH_IMAGES} images reached.`);
+      break;
     }
-    lines = rows.filter((line) => line.length > 0);
-  } else {
-    lines = text
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0);
+
+    const { baseName, entry } = imageEntries[i];
+    const buffer = await entry.async('arraybuffer');
+    if (buffer.byteLength > MAX_IMAGE_BYTES) {
+      rejected.push(`${baseName} (exceeds 10 MB)`);
+      continue;
+    }
+    if (extractedBytes + buffer.byteLength > MAX_ZIP_EXTRACTED_BYTES) {
+      rejected.push('ZIP extracted size exceeded 250 MB safety limit.');
+      break;
+    }
+    extractedBytes += buffer.byteLength;
+
+    const mime = getImageMimeFromName(baseName);
+    const file = new File([buffer], baseName, { type: mime });
+    const stem = getFileStem(baseName);
+    const lowerBase = baseName.toLowerCase();
+
+    let caption = '';
+    if (parsedMaster) {
+      if (parsedMaster.byFileName.size > 0) {
+        caption =
+          parsedMaster.byFileName.get(lowerBase) ??
+          parsedMaster.byFileName.get(stem) ??
+          '';
+      } else {
+        const idx = extractedItems.length;
+        caption = parsedMaster.lines[idx] ?? '';
+      }
+    } else if (sidecarEntries.has(stem)) {
+      const sideEntry = sidecarEntries.get(stem)!;
+      const sideBytes = await sideEntry.async('uint8array');
+      if (sideBytes.byteLength <= 128 * 1024 && extractedBytes + sideBytes.byteLength <= MAX_ZIP_EXTRACTED_BYTES) {
+        extractedBytes += sideBytes.byteLength;
+        caption = new TextDecoder('utf-8').decode(sideBytes).replace(/^\uFEFF/, '').trim().slice(0, 2200);
+        if (!captionSourceName) captionSourceName = 'per-image .txt files';
+      }
+    }
+
+    if (caption) captionCount += 1;
+    extractedItems.push({ file, caption });
   }
 
-  // Skip an obvious header row like "caption" or "captions" or "message"
-  if (
-    lines.length > 1 &&
-    /^(caption|captions|message|text|post caption)$/i.test(lines[0])
-  ) {
-    lines = lines.slice(1);
-  }
-
-  return lines.map((l) => l.slice(0, 2200));
+  return {
+    items: extractedItems,
+    rejected,
+    captionSourceName,
+    captionCount,
+  };
 }
 
 function buildScheduleTimestamps(params: {
@@ -201,14 +440,19 @@ function buildScheduleTimestamps(params: {
   nowMs: number;
 }): {
   timestamps: number[];
-  skippedPastSlots: number;
+  movedToOneHour: number;
+  movedFlags: boolean[];
   overflowCount: number;
 } {
   const { count, startDate, timeSlots, nowMs } = params;
-  if (count <= 0) return { timestamps: [], skippedPastSlots: 0, overflowCount: 0 };
+  if (count <= 0) {
+    return { timestamps: [], movedToOneHour: 0, movedFlags: [], overflowCount: 0 };
+  }
 
   const parsedDate = startDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (!parsedDate) return { timestamps: [], skippedPastSlots: 0, overflowCount: 0 };
+  if (!parsedDate) {
+    return { timestamps: [], movedToOneHour: 0, movedFlags: [], overflowCount: 0 };
+  }
   const year = Number(parsedDate[1]);
   const month = Number(parsedDate[2]) - 1;
   const day = Number(parsedDate[3]);
@@ -225,13 +469,15 @@ function buildScheduleTimestamps(params: {
     .sort((a, b) => a.total - b.total);
 
   if (sortedMinutes.length === 0) {
-    return { timestamps: [], skippedPastSlots: 0, overflowCount: 0 };
+    return { timestamps: [], movedToOneHour: 0, movedFlags: [], overflowCount: 0 };
   }
 
   const minAllowedMs = nowMs + MIN_LEAD_MS;
+  const oneHourLaterMs = nowMs + 60 * 60 * 1000;
   const maxAllowedMs = nowMs + MAX_SCHEDULE_AHEAD_MS;
   const timestamps: number[] = [];
-  let skippedPastSlots = 0;
+  const movedFlags: boolean[] = [];
+  let movedToOneHour = 0;
   let dayOffset = 0;
 
   while (timestamps.length < count && dayOffset < 60) {
@@ -240,16 +486,21 @@ function buildScheduleTimestamps(params: {
       const candidate = new Date(year, month, day + dayOffset, slot.hh, slot.mm, 0, 0);
       const ms = candidate.getTime();
       if (ms < minAllowedMs) {
-        skippedPastSlots += 1;
+        // Move this specific past / <10m post to 1 hour from now (+5m gap if multiple collide)
+        const adjustedMs = oneHourLaterMs + movedToOneHour * 5 * 60 * 1000;
+        timestamps.push(Math.floor(adjustedMs / 1000));
+        movedFlags.push(true);
+        movedToOneHour += 1;
         continue;
       }
       timestamps.push(Math.floor(ms / 1000));
+      movedFlags.push(false);
     }
     dayOffset += 1;
   }
 
   const overflowCount = timestamps.filter((ts) => ts * 1000 > maxAllowedMs).length;
-  return { timestamps, skippedPastSlots, overflowCount };
+  return { timestamps, movedToOneHour, movedFlags, overflowCount };
 }
 
 function uploadFileDirectToR2(uploadUrl: string, file: File, contentType: string): Promise<void> {
@@ -294,6 +545,7 @@ export function ImagePostSection({
 
   const [items, setItems] = useState<QueuedImageItem[]>([]);
   const [dragging, setDragging] = useState(false);
+  const [zipExtracting, setZipExtracting] = useState(false);
   const [uploadNotice, setUploadNotice] = useState('');
 
   // Caption file info
@@ -496,24 +748,29 @@ export function ImagePostSection({
     return new Set(normalized).size !== normalized.length;
   }, [timeSlots]);
 
-  const addImageFiles = (fileList: FileList | null) => {
+  const addImageFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
     if (!selectedPage) {
       setPickerOpen(true);
       return;
     }
 
+    const incoming = Array.from(fileList);
+    const zipFiles = incoming.filter((f) => isZipFile(f));
+    const regularFiles = incoming.filter((f) => !isZipFile(f));
+
     const rejected: string[] = [];
     const added: QueuedImageItem[] = [];
-    const remainingSlots = Math.max(0, MAX_BATCH_IMAGES - items.length);
+    let remainingSlots = Math.max(0, MAX_BATCH_IMAGES - items.length);
 
-    for (const file of Array.from(fileList)) {
-      if (added.length >= remainingSlots) {
+    // 1. Handle direct image files (and allow dropping a lone caption .txt/.csv alongside!)
+    for (const file of regularFiles) {
+      if (remainingSlots <= 0) {
         rejected.push(`Batch limit of ${MAX_BATCH_IMAGES} images reached.`);
         break;
       }
       if (!isSupportedImageFile(file)) {
-        rejected.push(`${file.name} (unsupported format — use JPG, PNG, or WebP)`);
+        rejected.push(`${file.name} (unsupported format — use JPG, PNG, WebP, or ZIP)`);
         continue;
       }
       if (file.size > MAX_IMAGE_BYTES) {
@@ -527,6 +784,60 @@ export function ImagePostSection({
         caption: '',
         status: 'pending',
       });
+      remainingSlots -= 1;
+    }
+
+    // 2. Smartly extract ZIP archive(s): auto-detect images + CSV/TXT captions inside
+    if (zipFiles.length > 0) {
+      setZipExtracting(true);
+      let detectedCaptionSource = '';
+      let detectedCaptionCount = 0;
+
+      try {
+        for (const zipFile of zipFiles) {
+          if (remainingSlots <= 0) {
+            rejected.push(`Batch limit of ${MAX_BATCH_IMAGES} images reached.`);
+            break;
+          }
+          try {
+            const bundle = await extractZipBundle(zipFile, remainingSlots);
+            for (const entry of bundle.items) {
+              added.push({
+                id: makeLocalId(),
+                file: entry.file,
+                previewUrl: URL.createObjectURL(entry.file),
+                caption: entry.caption,
+                status: 'pending',
+              });
+              remainingSlots -= 1;
+            }
+            rejected.push(...bundle.rejected);
+            if (bundle.captionSourceName) {
+              detectedCaptionSource = `${zipFile.name} (${bundle.captionSourceName})`;
+              detectedCaptionCount += bundle.captionCount;
+            }
+            if (bundle.items.length === 0 && bundle.rejected.length === 0) {
+              rejected.push(`${zipFile.name} contains no supported JPG/PNG/WebP images.`);
+            }
+          } catch (err) {
+            rejected.push(
+              err instanceof Error ? err.message : `Could not read ${zipFile.name}.`
+            );
+          }
+        }
+      } finally {
+        setZipExtracting(false);
+      }
+
+      if (detectedCaptionSource && detectedCaptionCount > 0) {
+        setCaptionFileName(detectedCaptionSource);
+        setCaptionFileCount(detectedCaptionCount);
+        onNotify?.(
+          `Detected ${added.length} image(s) and ${detectedCaptionCount} caption(s) from ${detectedCaptionSource}.`
+        );
+      } else if (added.length > 0) {
+        onNotify?.(`Extracted ${added.length} image(s) from ZIP archive.`);
+      }
     }
 
     if (added.length > 0) {
@@ -578,7 +889,8 @@ export function ImagePostSection({
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setDragging(false);
-    addImageFiles(e.dataTransfer.files);
+    if (zipExtracting || running || enqueuing) return;
+    void addImageFiles(e.dataTransfer.files);
   };
 
   const handleConfirmAction = () => {
@@ -907,10 +1219,10 @@ export function ImagePostSection({
             </span>
             <div>
               <h2 className="text-sm font-semibold text-[#0B1220]">
-                Upload Bulk Images
+                Upload Bulk Images or ZIP
               </h2>
               <p className="text-xs text-[#64748B] mt-0.5">
-                JPG, PNG, or WebP · up to 10 MB each · max {MAX_BATCH_IMAGES} images per batch
+                JPG, PNG, WebP, or a <strong className="text-[#334155]">.zip</strong> bundle (auto-detects images + CSV/TXT captions) · max {MAX_BATCH_IMAGES} images
               </p>
             </div>
           </div>
@@ -918,10 +1230,10 @@ export function ImagePostSection({
           <input
             ref={fileInputRef}
             type="file"
-            accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+            accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp,.zip,application/zip,application/x-zip-compressed"
             multiple
             className="hidden"
-            onChange={(e) => addImageFiles(e.target.files)}
+            onChange={(e) => void addImageFiles(e.target.files)}
           />
 
           <div
@@ -929,18 +1241,18 @@ export function ImagePostSection({
             tabIndex={0}
             onClick={() => {
               if (!selectedPage) setPickerOpen(true);
-              else if (!running) fileInputRef.current?.click();
+              else if (!running && !enqueuing && !zipExtracting) fileInputRef.current?.click();
             }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault();
                 if (!selectedPage) setPickerOpen(true);
-                else if (!running) fileInputRef.current?.click();
+                else if (!running && !enqueuing && !zipExtracting) fileInputRef.current?.click();
               }
             }}
             onDragOver={(e) => {
               e.preventDefault();
-              if (selectedPage && !running) setDragging(true);
+              if (selectedPage && !running && !enqueuing && !zipExtracting) setDragging(true);
             }}
             onDragLeave={() => setDragging(false)}
             onDrop={handleDrop}
@@ -953,19 +1265,29 @@ export function ImagePostSection({
             }`}
           >
             <div className="w-10 h-10 rounded-lg bg-[#EFF6FF] text-[#1D4ED8] flex items-center justify-center mb-2.5">
-              <ImagePlus className="w-5 h-5" aria-hidden="true" />
+              {zipExtracting ? (
+                <Loader2 className="w-5 h-5 animate-spin" aria-hidden="true" />
+              ) : dragging ? (
+                <FileArchive className="w-5 h-5" aria-hidden="true" />
+              ) : (
+                <ImagePlus className="w-5 h-5" aria-hidden="true" />
+              )}
             </div>
             <p className="text-sm font-semibold text-[#0B1220]">
-              {!selectedPage
+              {zipExtracting
+                ? 'Extracting ZIP & detecting captions...'
+                : !selectedPage
                 ? 'Select a Target Page first'
                 : items.length > 0
-                ? 'Click or drop to add more images'
-                : 'Click or drop images here'}
+                ? 'Click or drop more images / ZIP'
+                : 'Click or drop images or a ZIP file'}
             </p>
             <p className="mt-1 text-xs text-[#64748B]">
-              {items.length > 0
+              {zipExtracting
+                ? 'Reading images and matching CSV/TXT captions automatically'
+                : items.length > 0
                 ? `${items.length} / ${MAX_BATCH_IMAGES} images in queue`
-                : 'Instant previews · schedule everything in one click'}
+                : 'ZIP supports subfolders, 1-line captions, or filename+caption CSV'}
             </p>
           </div>
         </section>
@@ -1164,11 +1486,12 @@ export function ImagePostSection({
         </div>
 
         {/* Smart Scheduler Warnings */}
-        {schedulePlan.skippedPastSlots > 0 && (
+        {schedulePlan.movedToOneHour > 0 && (
           <div className="rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] px-3.5 py-2 text-xs text-[#1E3A8A] flex items-center gap-2">
             <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
             <span>
-              {schedulePlan.skippedPastSlots} slot(s) on {startDate} were earlier than the 10-minute minimum lead time, so they were automatically rolled to the next valid slot.
+              {schedulePlan.movedToOneHour} post(s) on {startDate} were in the past or under 10 minutes away, so they were set to <strong>1 hour from upload</strong>
+              {schedulePlan.movedToOneHour > 1 ? ' (spaced 5 min apart).' : '.'}
             </span>
           </div>
         )}
@@ -1267,7 +1590,10 @@ export function ImagePostSection({
                             }`}
                           >
                             <CalendarClock className="w-3 h-3 shrink-0" aria-hidden="true" />
-                            <span className="truncate">{formatScheduleSlot(plannedUnix)}</span>
+                            <span className="truncate">
+                              {formatScheduleSlot(plannedUnix)}
+                              {schedulePlan.movedFlags[idx] ? ' (+1 hr)' : ''}
+                            </span>
                           </p>
                         )}
                       </div>
@@ -1554,7 +1880,7 @@ export function ImagePostSection({
                             </p>
                             <p className="font-mono text-[#64748B] truncate">
                               {formatScheduleSlot(it.scheduledPublishTime)}
-                              {it.adjustedFrom ? ' (pushed past 10m floor)' : ''}
+                              {it.adjustedFrom ? ' (moved to +1 hr)' : ''}
                             </p>
                             {it.error && (
                               <p className="text-[#B91C1C] truncate mt-0.5">{it.error}</p>

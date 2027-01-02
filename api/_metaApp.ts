@@ -2997,22 +2997,10 @@ export function createMetaApiApp(): express.Express {
 
         let targetSec = item.scheduledPublishTime;
         if (targetSec < minMetaSec) {
-          if (targetSec >= nowSec - 6 * 60 * 60) {
-            // Slipped inside 10 min while waiting in rate-limit queue -> safely bump to +11 min
-            if (!item.adjustedFrom) item.adjustedFrom = targetSec;
-            targetSec = nowSec + 11 * 60;
-            item.scheduledPublishTime = targetSec;
-          } else {
-            item.status = 'error';
-            item.error = 'Scheduled time passed before the queue reached this image.';
-            item.completedAt = Date.now();
-            await deleteR2ObjectSafe(s3, config.bucketName, item.objectKey);
-            item.objectKey = '';
-            processed += 1;
-            job.updatedAt = Date.now();
-            await writeR2Json(s3, config.bucketName, jobKey, job);
-            continue;
-          }
+          // Any post under 10 min or already in the past moves safely to 1 hour from now
+          if (!item.adjustedFrom) item.adjustedFrom = targetSec;
+          targetSec = nowSec + 60 * 60;
+          item.scheduledPublishTime = targetSec;
         }
 
         if (targetSec > maxMetaSec) {
@@ -3193,9 +3181,11 @@ export function createMetaApiApp(): express.Express {
 
       const nowSec = Math.floor(Date.now() / 1000);
       const minSec = nowSec + 10 * 60; // Strict 10-minute minimum lead time
+      const oneHourFromNowSec = nowSec + 60 * 60; // Move past / <10m posts to +1 hour
       const maxSec = nowSec + 29 * 24 * 60 * 60;
 
       const validatedItems: PhotoQueueItemRecord[] = [];
+      let autoMovedOffset = 0;
       for (let i = 0; i < rawItems.length; i++) {
         const entry = rawItems[i] as {
           objectKey?: unknown;
@@ -3208,14 +3198,25 @@ export function createMetaApiApp(): express.Express {
           res.status(400).json({ error: `Image #${i + 1} has an invalid upload reference.` });
           return;
         }
-        const scheduledPublishTime = Number(entry?.scheduledPublishTime);
-        if (
-          !Number.isInteger(scheduledPublishTime) ||
-          scheduledPublishTime < minSec ||
-          scheduledPublishTime > maxSec
-        ) {
+        const rawScheduled = Number(entry?.scheduledPublishTime);
+        if (!Number.isInteger(rawScheduled) || rawScheduled <= 0) {
           res.status(400).json({
-            error: `Image #${i + 1} scheduled time must be at least 10 minutes from now and within 29 days.`,
+            error: `Image #${i + 1} has an invalid scheduled timestamp.`,
+          });
+          return;
+        }
+
+        let scheduledPublishTime = rawScheduled;
+        let adjustedFrom: number | undefined;
+        if (scheduledPublishTime < minSec) {
+          adjustedFrom = scheduledPublishTime;
+          scheduledPublishTime = oneHourFromNowSec + autoMovedOffset * 60;
+          autoMovedOffset += 5;
+        }
+
+        if (scheduledPublishTime > maxSec) {
+          res.status(400).json({
+            error: `Image #${i + 1} scheduled time exceeds Facebook’s 29-day API limit.`,
           });
           return;
         }
@@ -3232,6 +3233,7 @@ export function createMetaApiApp(): express.Express {
           objectKey,
           message,
           scheduledPublishTime,
+          ...(adjustedFrom !== undefined ? { adjustedFrom } : {}),
           status: 'pending',
           attempts: 0,
         });
