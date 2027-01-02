@@ -15,6 +15,7 @@ import {
   ImagePlus,
   Layers,
   Loader2,
+  Play,
   RefreshCw,
   RotateCcw,
   Trash2,
@@ -572,6 +573,11 @@ export function ImagePostSection({
   const [persistentKeyConfigured, setPersistentKeyConfigured] = useState(true);
   const [expandedJobId, setExpandedJobId] = useState<string | null>(null);
   const [busyJobId, setBusyJobId] = useState<string | null>(null);
+  const photoTickInFlightRef = useRef(false);
+  const serverJobsRef = useRef<PhotoQueueJob[]>([]);
+  useEffect(() => {
+    serverJobsRef.current = serverJobs;
+  }, [serverJobs]);
 
   const timezone = useMemo(() => {
     try {
@@ -654,32 +660,67 @@ export function ImagePostSection({
     [serverJobs]
   );
 
+  const isPhotoJobReadyToTick = (j: PhotoQueueJob, now: number): boolean => {
+    if (j.pendingCount <= 0) return false;
+    if ((j.status === 'queued' || j.status === 'rate_limited') && j.nextAttemptAt <= now) {
+      return true;
+    }
+    if (j.status === 'processing' && (j.processingUntil ?? 0) <= now) {
+      return true;
+    }
+    return false;
+  };
+
+  const runPhotoTick = (jobId: string, options?: { force?: boolean; showBusy?: boolean }) => {
+    if (photoTickInFlightRef.current && !options?.force) return;
+    photoTickInFlightRef.current = true;
+    if (options?.showBusy) setBusyJobId(jobId);
+
+    void tickPhotoScheduleJob(
+      jobId,
+      undefined,
+      options?.force ? { force: true } : undefined
+    )
+      .then((res) => {
+        setServerJobs((prev) =>
+          prev.map((j) => (j.jobId === res.job.jobId ? res.job : j))
+        );
+        setJobsError('');
+      })
+      .catch((err) => {
+        setJobsError(
+          err instanceof Error
+            ? err.message
+            : 'Could not advance photo schedule queue. Click Run now to retry.'
+        );
+        void loadServerJobs(true);
+      })
+      .finally(() => {
+        photoTickInFlightRef.current = false;
+        if (options?.showBusy) setBusyJobId(null);
+      });
+  };
+
   useEffect(() => {
     if (!hasActiveServerJobs) return;
-    const timer = window.setInterval(() => {
+    const step = () => {
+      if (photoTickInFlightRef.current) return;
       const now = Date.now();
-      const dueJob = serverJobs.find(
-        (j) =>
-          (j.status === 'queued' || j.status === 'rate_limited') &&
-          j.pendingCount > 0 &&
-          j.nextAttemptAt <= now
-      );
+      const dueJob = serverJobsRef.current.find((j) => isPhotoJobReadyToTick(j, now));
       if (dueJob) {
-        void tickPhotoScheduleJob(dueJob.jobId)
-          .then((res) => {
-            setServerJobs((prev) =>
-              prev.map((j) => (j.jobId === res.job.jobId ? res.job : j))
-            );
-          })
-          .catch(() => {
-            void loadServerJobs(true);
-          });
+        runPhotoTick(dueJob.jobId);
       } else {
         void loadServerJobs(true);
       }
-    }, 8000);
-    return () => window.clearInterval(timer);
-  }, [hasActiveServerJobs, serverJobs]);
+    };
+    const initialKick = window.setTimeout(step, 500);
+    const timer = window.setInterval(step, 8000);
+    return () => {
+      window.clearTimeout(initialKick);
+      window.clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasActiveServerJobs]);
 
   // Keep timeSlots length synced with postsPerDay
   const handlePostsPerDayChange = (nextCount: number) => {
@@ -1072,8 +1113,10 @@ export function ImagePostSection({
       setCaptionFileCount(0);
 
       onNotify?.(
-        `Queued ${enqueueItems.length} image(s) in backend storage for ${selectedPage.name}. Rate limits & cleanup are handled automatically.`
+        `Queued ${enqueueItems.length} image(s) in R2 storage for ${selectedPage.name}. Starting schedule now...`
       );
+      // Immediately start processing inside an awaited request (essential on Vercel Serverless)
+      runPhotoTick(res.job.jobId, { showBusy: true });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Could not queue batch on server.';
       setRunError(msg);
@@ -1783,7 +1826,9 @@ export function ImagePostSection({
                             {job.status === 'queued'
                               ? 'Queued in backend'
                               : job.status === 'processing'
-                              ? 'Sending to Facebook...'
+                              ? (job.processingUntil ?? 0) > nowTick
+                                ? 'Sending to Facebook...'
+                                : 'Stalled run detected · retrying...'
                               : job.status === 'rate_limited'
                               ? isWaitingBackoff
                                 ? `Rate-limit pause · retrying in ${formatRelativeWait(job.nextAttemptAt, nowTick)}`
@@ -1815,6 +1860,24 @@ export function ImagePostSection({
                           <span>Resume</span>
                         </button>
                       )}
+                      {job.pendingCount > 0 &&
+                        (job.status === 'queued' ||
+                          job.status === 'rate_limited' ||
+                          (job.status === 'processing' && (job.processingUntil ?? 0) <= nowTick)) && (
+                          <button
+                            type="button"
+                            disabled={busyJobId === job.jobId || photoTickInFlightRef.current}
+                            onClick={() => runPhotoTick(job.jobId, { force: true, showBusy: true })}
+                            className="min-h-[32px] px-3 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-xs font-semibold text-white inline-flex items-center gap-1.5 disabled:opacity-50"
+                          >
+                            {busyJobId === job.jobId ? (
+                              <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <Play className="w-3 h-3" aria-hidden="true" />
+                            )}
+                            <span>Run now</span>
+                          </button>
+                        )}
                       <button
                         type="button"
                         onClick={() => setExpandedJobId(isExpanded ? null : job.jobId)}

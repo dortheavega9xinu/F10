@@ -19,7 +19,8 @@ const __dirname = path.dirname(__filename);
 const GRAPH_VERSION = 'v21.0';
 const GRAPH_BASE = `https://graph.facebook.com/${GRAPH_VERSION}`;
 const FETCH_TIMEOUT_MS = 10_000;
-const REEL_UPLOAD_TIMEOUT_MS = 120_000;
+const IS_SERVERLESS = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+const REEL_UPLOAD_TIMEOUT_MS = IS_SERVERLESS ? 48_000 : 120_000;
 const MAX_REEL_BYTES = 500 * 1024 * 1024; // 500 MB legacy chunked limit
 const MAX_CHUNK_BYTES = 4 * 1024 * 1024 + 256 * 1024; // ~4.25 MB max per chunk request
 const MAX_R2_VIDEO_BYTES = 1024 * 1024 * 1024; // 1 GB direct Cloudflare R2 upload limit
@@ -27,14 +28,14 @@ const MAX_R2_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB per scheduled image
 const MAX_PHOTO_JOB_ITEMS = 100;
 const PHOTO_JOB_PREFIX = 'photo-jobs/';
 const PHOTO_JOB_TTL_MS = 14 * 24 * 60 * 60 * 1000; // Auto-clean finished manifests after 14 days
-const PHOTO_JOB_LEASE_MS = 90 * 1000; // Lease to prevent concurrent double-processing
+const PHOTO_JOB_LEASE_MS = IS_SERVERLESS ? 55 * 1000 : 90 * 1000; // Lease to prevent concurrent double-processing
 const PHOTO_JOB_SPACING_MS = 1500; // Gentle spacing between Graph API calls
 const PHOTO_JOB_MAX_ATTEMPTS = 12;
 const REEL_JOB_PREFIX = 'reel-jobs/';
 const REEL_QUEUE_MEDIA_PREFIX = 'reel-queue-media/';
 const MAX_REEL_JOB_ITEMS = 100;
 const REEL_JOB_TTL_MS = 14 * 24 * 60 * 60 * 1000; // Auto-clean finished manifests after 14 days
-const REEL_JOB_LEASE_MS = 3 * 60 * 1000; // Lease covers Meta 120s rupload ingestion safely
+const REEL_JOB_LEASE_MS = IS_SERVERLESS ? 70 * 1000 : 3 * 60 * 1000; // Lease covers Meta rupload ingestion safely
 const REEL_JOB_MAX_ATTEMPTS = 24; // Patiently waits across 1-2+ days of Meta rate limits
 const REEL_COOLDOWN_DIFF_PAGE_MIN_MS = 3 * 60 * 1000; // 3-5 min between different Pages
 const REEL_COOLDOWN_DIFF_PAGE_MAX_MS = 5 * 60 * 1000;
@@ -2919,6 +2920,7 @@ export function createMetaApiApp(): express.Express {
       updatedAt: job.updatedAt,
       completedAt: job.completedAt ?? null,
       nextAttemptAt: job.nextAttemptAt,
+      processingUntil: job.processingUntil ?? 0,
       rateLimitMessage: job.rateLimitMessage ?? null,
       totalCount: job.items.length,
       scheduledCount,
@@ -2992,7 +2994,8 @@ export function createMetaApiApp(): express.Express {
     s3: S3Client,
     config: R2Config,
     jobKey: string,
-    maxItemsPerRun: number
+    maxItemsPerRun: number,
+    options?: { force?: boolean }
   ): Promise<{
     job: PhotoQueueJobRecord | null;
     processed: number;
@@ -3030,10 +3033,10 @@ export function createMetaApiApp(): express.Express {
       ) {
         return { job, processed: 0, rateLimited: false };
       }
-      if (job.nextAttemptAt > now) {
+      if (!options?.force && job.nextAttemptAt > now) {
         return { job, processed: 0, rateLimited: job.status === 'rate_limited' };
       }
-      if (job.processingUntil > now) {
+      if (!options?.force && job.processingUntil > now) {
         return { job, processed: 0, rateLimited: false };
       }
 
@@ -3232,6 +3235,26 @@ export function createMetaApiApp(): express.Express {
       }
 
       return { job, processed, rateLimited };
+    } catch (err) {
+      // Never leave a job orphaned in 'processing' if an unexpected error occurs
+      try {
+        const current = await readR2Json<PhotoQueueJobRecord>(s3, config.bucketName, jobKey);
+        if (current && current.status === 'processing') {
+          current.status = 'rate_limited';
+          current.processingUntil = 0;
+          current.nextAttemptAt = Date.now() + 60_000;
+          current.rateLimitMessage =
+            err instanceof Error && err.message
+              ? `Temporary error (${err.message.slice(0, 140)}). Retrying shortly.`
+              : 'Temporary error while processing photo queue. Retrying shortly.';
+          current.updatedAt = Date.now();
+          await writeR2Json(s3, config.bucketName, jobKey, current);
+          return { job: current, processed: 0, rateLimited: true };
+        }
+      } catch {
+        // Ignore secondary R2 recovery error
+      }
+      throw err;
     } finally {
       activePhotoJobKeys.delete(jobKey);
     }
@@ -3419,10 +3442,12 @@ export function createMetaApiApp(): express.Express {
         return;
       }
 
-      // Kick off processing immediately in the background on long-lived Node servers
-      void processPhotoJobByKey(s3, config, key, 2).catch(() => {
-        // Errors are recorded inside the job JSON
-      });
+      // On long-lived Node servers we can kick off immediately; on Vercel serverless the client fires an awaited /tick right after 202 so the lambda isn't frozen mid-flight
+      if (!IS_SERVERLESS) {
+        void processPhotoJobByKey(s3, config, key, 2).catch(() => {
+          // Errors are recorded inside the job JSON
+        });
+      }
 
       res.status(202).json({
         ok: true,
@@ -3539,7 +3564,8 @@ export function createMetaApiApp(): express.Express {
         }
       }
 
-      const result = await processPhotoJobByKey(s3, config, key, 4);
+      const force = req.body?.force === true;
+      const result = await processPhotoJobByKey(s3, config, key, IS_SERVERLESS ? 2 : 4, { force });
       if (!result.job) {
         res.status(404).json({ error: 'Queue job not found.' });
         return;
@@ -3718,6 +3744,7 @@ export function createMetaApiApp(): express.Express {
       updatedAt: job.updatedAt,
       completedAt: job.completedAt ?? null,
       nextAttemptAt: job.nextAttemptAt,
+      processingUntil: job.processingUntil ?? 0,
       rateLimitMessage: job.rateLimitMessage ?? null,
       totalCount: job.items.length,
       scheduledCount,
@@ -3784,7 +3811,8 @@ export function createMetaApiApp(): express.Express {
   async function processReelJobByKey(
     s3: S3Client,
     config: R2Config,
-    jobKey: string
+    jobKey: string,
+    options?: { force?: boolean }
   ): Promise<{
     job: ReelQueueJobRecord | null;
     processed: number;
@@ -3821,10 +3849,10 @@ export function createMetaApiApp(): express.Express {
       ) {
         return { job, processed: 0, rateLimited: false };
       }
-      if (job.nextAttemptAt > now) {
+      if (!options?.force && job.nextAttemptAt > now) {
         return { job, processed: 0, rateLimited: job.status === 'rate_limited' };
       }
-      if (job.processingUntil > now) {
+      if (!options?.force && job.processingUntil > now) {
         return { job, processed: 0, rateLimited: false };
       }
 
@@ -4112,6 +4140,26 @@ export function createMetaApiApp(): express.Express {
 
       await writeR2Json(s3, config.bucketName, jobKey, job);
       return { job, processed: 1, rateLimited: false };
+    } catch (err) {
+      // Never leave a Reel job orphaned in 'processing' if an unexpected error occurs
+      try {
+        const current = await readR2Json<ReelQueueJobRecord>(s3, config.bucketName, jobKey);
+        if (current && current.status === 'processing') {
+          current.status = 'rate_limited';
+          current.processingUntil = 0;
+          current.nextAttemptAt = Date.now() + 2 * 60_000;
+          current.rateLimitMessage =
+            err instanceof Error && err.message
+              ? `Temporary error (${err.message.slice(0, 140)}). Retrying shortly.`
+              : 'Temporary error while scheduling Reel. Retrying shortly.';
+          current.updatedAt = Date.now();
+          await writeR2Json(s3, config.bucketName, jobKey, current);
+          return { job: current, processed: 0, rateLimited: true };
+        }
+      } catch {
+        // Ignore secondary R2 recovery error
+      }
+      throw err;
     } finally {
       activeReelJobKeys.delete(jobKey);
     }
@@ -4389,10 +4437,12 @@ export function createMetaApiApp(): express.Express {
         await deleteR2ObjectSafe(s3, config.bucketName, sourceKey);
       }
 
-      // Kick off only the FIRST Reel gently in the background (subsequent Reels wait 3-15 min)
-      void processReelJobByKey(s3, config, jobKey).catch(() => {
-        // Recorded safely in job manifest
-      });
+      // On long-lived Node servers we can kick off immediately; on Vercel serverless the client triggers an awaited /tick right after 202 so Vercel doesn't freeze the lambda mid-upload
+      if (!IS_SERVERLESS) {
+        void processReelJobByKey(s3, config, jobKey).catch(() => {
+          // Recorded safely in job manifest
+        });
+      }
 
       res.status(202).json({
         ok: true,
@@ -4530,7 +4580,8 @@ export function createMetaApiApp(): express.Express {
         }
       }
 
-      const result = await processReelJobByKey(s3, config, key);
+      const force = req.body?.force === true;
+      const result = await processReelJobByKey(s3, config, key, { force });
       if (!result.job) {
         res.status(404).json({ error: 'Queue job not found.' });
         return;

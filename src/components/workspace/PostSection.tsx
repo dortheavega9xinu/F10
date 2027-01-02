@@ -489,6 +489,10 @@ export function PostSection({
   const [expandedReelJobId, setExpandedReelJobId] = useState<string | null>(null);
   const [busyReelJobId, setBusyReelJobId] = useState<string | null>(null);
   const reelTickInFlightRef = useRef(false);
+  const reelServerJobsRef = useRef<ReelQueueJob[]>([]);
+  useEffect(() => {
+    reelServerJobsRef.current = reelServerJobs;
+  }, [reelServerJobs]);
 
   // Confirmation modal for all remove/delete/cancel actions
   const [pendingConfirm, setPendingConfirm] = useState<
@@ -671,39 +675,85 @@ export function PostSection({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [userId]);
 
-  // Gently poll & nudge active Reel queue jobs while tab is open
+  const isReelJobReadyToTick = (j: ReelQueueJob, now: number): boolean => {
+    if (j.pendingCount <= 0) return false;
+    if ((j.status === 'queued' || j.status === 'rate_limited') && j.nextAttemptAt <= now) {
+      return true;
+    }
+    if (j.status === 'processing' && (j.processingUntil ?? 0) <= now) {
+      return true;
+    }
+    return false;
+  };
+
+  const runReelTick = (jobId: string, options?: { force?: boolean; showBusy?: boolean }) => {
+    if (reelTickInFlightRef.current && !options?.force) return;
+    reelTickInFlightRef.current = true;
+    if (options?.showBusy && mountedRef.current) setBusyReelJobId(jobId);
+
+    const accountsForTick: Array<{ fbUserId: string; sealedToken: string }> = [];
+    const targetJob = reelServerJobsRef.current.find((j) => j.jobId === jobId);
+    if (targetJob && options?.force) {
+      const seen = new Set<string>();
+      for (const it of targetJob.items) {
+        if (it.status !== 'pending' || !it.fbUserId || seen.has(it.fbUserId)) continue;
+        const sealed = sealedTokensRef.current.get(it.fbUserId);
+        if (sealed) {
+          seen.add(it.fbUserId);
+          accountsForTick.push({ fbUserId: it.fbUserId, sealedToken: sealed });
+        }
+      }
+    }
+
+    void tickReelScheduleJob(
+      jobId,
+      accountsForTick.length > 0 ? accountsForTick : undefined,
+      options?.force ? { force: true } : undefined
+    )
+      .then((res) => {
+        if (!mountedRef.current) return;
+        setReelServerJobs((prev) =>
+          prev.map((j) => (j.jobId === res.job.jobId ? res.job : j))
+        );
+        setReelJobsError('');
+        void syncReelJobsToHistory([res.job]);
+      })
+      .catch((err) => {
+        if (!mountedRef.current) return;
+        setReelJobsError(
+          err instanceof Error
+            ? err.message
+            : 'Could not advance Reel schedule queue. Click Run now to retry.'
+        );
+        void loadReelServerJobs(true);
+      })
+      .finally(() => {
+        reelTickInFlightRef.current = false;
+        if (options?.showBusy && mountedRef.current) setBusyReelJobId(null);
+      });
+  };
+
+  // Poll & nudge active Reel queue jobs while tab is open (stable interval, no resets on state change)
   useEffect(() => {
     if (!hasActiveReelServerJobs) return;
-    const pollId = window.setInterval(() => {
+    const step = () => {
       if (!mountedRef.current || reelTickInFlightRef.current) return;
       const now = Date.now();
-      const readyJob = reelServerJobs.find(
-        (j) =>
-          j.pendingCount > 0 &&
-          (j.status === 'queued' || j.status === 'rate_limited') &&
-          j.nextAttemptAt <= now
-      );
+      const readyJob = reelServerJobsRef.current.find((j) => isReelJobReadyToTick(j, now));
       if (readyJob) {
-        reelTickInFlightRef.current = true;
-        void tickReelScheduleJob(readyJob.jobId)
-          .then((res) => {
-            if (!mountedRef.current) return;
-            setReelServerJobs((prev) =>
-              prev.map((j) => (j.jobId === res.job.jobId ? res.job : j))
-            );
-            void syncReelJobsToHistory([res.job]);
-          })
-          .catch(() => {})
-          .finally(() => {
-            reelTickInFlightRef.current = false;
-          });
+        runReelTick(readyJob.jobId);
       } else {
         void loadReelServerJobs(true);
       }
-    }, 15_000);
-    return () => window.clearInterval(pollId);
+    };
+    const initialKick = window.setTimeout(step, 500);
+    const pollId = window.setInterval(step, 10_000);
+    return () => {
+      window.clearTimeout(initialKick);
+      window.clearInterval(pollId);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasActiveReelServerJobs, reelServerJobs]);
+  }, [hasActiveReelServerJobs]);
 
   useEffect(() => {
     if (!previewItem) return;
@@ -1502,8 +1552,10 @@ export function PostSection({
       });
 
       onNotify(
-        `Saved ${payloadItems.length} Reel target(s) to persistent R2 storage. They will schedule slowly (1 at a time) until complete.`
+        `Saved ${payloadItems.length} Reel target(s) to R2 storage. Starting the first Reel now...`
       );
+      // Immediately start processing the first Reel inside an awaited request (essential on Vercel Serverless)
+      runReelTick(res.job.jobId, { showBusy: true });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Could not queue Reels on server.';
       setReelJobsError(msg);
@@ -2588,7 +2640,9 @@ export function PostSection({
                             )}
                             <span>
                               {job.status === 'processing'
-                                ? 'Uploading Reel to Facebook...'
+                                ? (job.processingUntil ?? 0) > nowTick
+                                  ? 'Uploading Reel to Facebook...'
+                                  : 'Stalled run detected · retrying...'
                                 : job.status === 'queued'
                                 ? isWaitingNext
                                   ? `Slow queue · next Reel in ${formatRelativeWait(job.nextAttemptAt, nowTick)}`
@@ -2625,6 +2679,24 @@ export function PostSection({
                             <span>Resume</span>
                           </button>
                         )}
+                        {job.pendingCount > 0 &&
+                          (job.status === 'queued' ||
+                            job.status === 'rate_limited' ||
+                            (job.status === 'processing' && (job.processingUntil ?? 0) <= nowTick)) && (
+                            <button
+                              type="button"
+                              disabled={busyReelJobId === job.jobId || reelTickInFlightRef.current}
+                              onClick={() => runReelTick(job.jobId, { force: true, showBusy: true })}
+                              className="min-h-[32px] px-3 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-xs font-semibold text-white inline-flex items-center gap-1.5 disabled:opacity-50"
+                            >
+                              {busyReelJobId === job.jobId ? (
+                                <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <Play className="w-3 h-3" aria-hidden="true" />
+                              )}
+                              <span>Run now</span>
+                            </button>
+                          )}
                         <button
                           type="button"
                           onClick={() => setExpandedReelJobId(isExpanded ? null : job.jobId)}

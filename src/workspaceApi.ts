@@ -2222,6 +2222,7 @@ export interface PhotoQueueJob {
   updatedAt: number;
   completedAt: number | null;
   nextAttemptAt: number;
+  processingUntil?: number;
   rateLimitMessage: string | null;
   totalCount: number;
   scheduledCount: number;
@@ -2332,7 +2333,8 @@ export async function fetchPhotoScheduleJobs(): Promise<{
 
 export async function tickPhotoScheduleJob(
   jobId: string,
-  refreshToken?: { fbUserId: string; sealedToken?: string }
+  refreshToken?: { fbUserId: string; sealedToken?: string },
+  options?: { force?: boolean }
 ): Promise<{ job: PhotoQueueJob; processed: number; rateLimited: boolean }> {
   const idToken = await getFreshFirebaseIdToken();
   const res = await fetch(`/api/meta/photos/jobs/${encodeURIComponent(jobId)}/tick`, {
@@ -2341,7 +2343,10 @@ export async function tickPhotoScheduleJob(
       Authorization: `Bearer ${idToken}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify(refreshToken ?? {}),
+    body: JSON.stringify({
+      ...(refreshToken ?? {}),
+      ...(options?.force ? { force: true } : {}),
+    }),
   });
   let payload: unknown = null;
   try {
@@ -2413,6 +2418,7 @@ export interface ReelQueueJob {
   updatedAt: number;
   completedAt: number | null;
   nextAttemptAt: number;
+  processingUntil?: number;
   rateLimitMessage: string | null;
   totalCount: number;
   scheduledCount: number;
@@ -2515,7 +2521,8 @@ export async function fetchReelScheduleJobs(): Promise<{
 
 export async function tickReelScheduleJob(
   jobId: string,
-  accounts?: Array<{ fbUserId: string; sealedToken: string }>
+  accounts?: Array<{ fbUserId: string; sealedToken: string }>,
+  options?: { force?: boolean }
 ): Promise<{ job: ReelQueueJob; processed: number; rateLimited: boolean }> {
   const idToken = await getFreshFirebaseIdToken();
   const res = await fetch(`/api/meta/reels/jobs/${encodeURIComponent(jobId)}/tick`, {
@@ -2524,7 +2531,10 @@ export async function tickReelScheduleJob(
       Authorization: `Bearer ${idToken}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify(accounts && accounts.length > 0 ? { accounts } : {}),
+    body: JSON.stringify({
+      ...(accounts && accounts.length > 0 ? { accounts } : {}),
+      ...(options?.force ? { force: true } : {}),
+    }),
   });
   let payload: unknown = null;
   try {
