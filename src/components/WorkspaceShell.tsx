@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { signOut, type User } from 'firebase/auth';
 import {
   BarChart3,
@@ -15,12 +15,18 @@ import {
 } from 'lucide-react';
 import { auth } from '../firebase';
 import {
+  fetchPhotoScheduleJobs,
+  fetchReelScheduleJobs,
   fetchSealedTokens,
   fetchWorkspaceData,
   hydrateServerTokens,
   pruneOldReelPosts,
+  tickPhotoScheduleJob,
+  tickReelScheduleJob,
   type FbAccount,
   type FbPage,
+  type PhotoQueueJob,
+  type ReelQueueJob,
 } from '../workspaceApi';
 import {
   clearWorkspaceCache,
@@ -203,6 +209,158 @@ export function WorkspaceShell({
     pruneWorkspaceCaches();
     void pruneOldReelPosts(user.uid);
   }, [user.uid]);
+
+  // Keep latest workspace state in refs for the app-wide automatic queue runner
+  const tabRef = useRef<WorkspaceTab>(tab);
+  const pagesRef = useRef<FbPage[]>(pages);
+  const accountsRef = useRef<FbAccount[]>(accounts);
+  const sealedTokensRef = useRef<Map<string, string>>(sealedTokens);
+  const bgReelInFlightRef = useRef(false);
+  const bgPhotoInFlightRef = useRef(false);
+  const bgReelAutoResumedRef = useRef<Set<string>>(new Set());
+  const bgPhotoAutoResumedRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    tabRef.current = tab;
+  }, [tab]);
+  useEffect(() => {
+    pagesRef.current = pages;
+  }, [pages]);
+  useEffect(() => {
+    accountsRef.current = accounts;
+  }, [accounts]);
+  useEffect(() => {
+    sealedTokensRef.current = sealedTokens;
+    // Allow one fresh auto-resume attempt if new/refreshed tokens arrived
+    if (sealedTokens.size > 0) {
+      bgReelAutoResumedRef.current.clear();
+      bgPhotoAutoResumedRef.current.clear();
+    }
+  }, [sealedTokens]);
+
+  // App-wide automatic queue runner: keeps Reel & Photo queues draining even when user is on another tab
+  useEffect(() => {
+    if (loading) return;
+    let cancelled = false;
+
+    const isReelJobReady = (j: ReelQueueJob, now: number): boolean => {
+      if (j.pendingCount <= 0) return false;
+      if ((j.status === 'queued' || j.status === 'rate_limited') && j.nextAttemptAt <= now) {
+        return true;
+      }
+      if (j.status === 'processing' && (j.processingUntil ?? 0) <= now) {
+        return true;
+      }
+      return false;
+    };
+
+    const isPhotoJobReady = (j: PhotoQueueJob, now: number): boolean => {
+      if (j.pendingCount <= 0) return false;
+      if ((j.status === 'queued' || j.status === 'rate_limited') && j.nextAttemptAt <= now) {
+        return true;
+      }
+      if (j.status === 'processing' && (j.processingUntil ?? 0) <= now) {
+        return true;
+      }
+      return false;
+    };
+
+    const tickBackgroundQueues = async () => {
+      if (cancelled) return;
+      const now = Date.now();
+
+      // Advance Reel queue automatically when user is NOT on the Post tab (PostSection handles it when mounted)
+      if (tabRef.current !== 'post' && !bgReelInFlightRef.current) {
+        bgReelInFlightRef.current = true;
+        try {
+          const { jobs } = await fetchReelScheduleJobs();
+          if (!cancelled) {
+            const ready = jobs.find((j) => isReelJobReady(j, now));
+            if (ready) {
+              await tickReelScheduleJob(ready.jobId);
+            } else {
+              const needsToken = jobs.find(
+                (j) =>
+                  j.pendingCount > 0 &&
+                  j.status === 'needs_token' &&
+                  !bgReelAutoResumedRef.current.has(j.jobId)
+              );
+              if (needsToken && sealedTokensRef.current.size > 0) {
+                const seen = new Set<string>();
+                const accountsForTick: Array<{ fbUserId: string; sealedToken: string }> = [];
+                for (const it of needsToken.items) {
+                  if (it.status !== 'pending' || !it.fbUserId || seen.has(it.fbUserId)) continue;
+                  const sealed = sealedTokensRef.current.get(it.fbUserId);
+                  if (sealed) {
+                    seen.add(it.fbUserId);
+                    accountsForTick.push({ fbUserId: it.fbUserId, sealedToken: sealed });
+                  }
+                }
+                if (accountsForTick.length > 0) {
+                  bgReelAutoResumedRef.current.add(needsToken.jobId);
+                  await tickReelScheduleJob(needsToken.jobId, accountsForTick);
+                }
+              }
+            }
+          }
+        } catch {
+          // Silent background retry on next interval
+        } finally {
+          bgReelInFlightRef.current = false;
+        }
+      }
+
+      if (cancelled) return;
+
+      // Advance Photo queue automatically when user is NOT on the Image Post tab (ImagePostSection handles it when mounted)
+      if (tabRef.current !== 'images' && !bgPhotoInFlightRef.current) {
+        bgPhotoInFlightRef.current = true;
+        try {
+          const { jobs } = await fetchPhotoScheduleJobs();
+          if (!cancelled) {
+            const ready = jobs.find((j) => isPhotoJobReady(j, now));
+            if (ready) {
+              await tickPhotoScheduleJob(ready.jobId);
+            } else {
+              const needsToken = jobs.find(
+                (j) =>
+                  j.pendingCount > 0 &&
+                  j.status === 'needs_token' &&
+                  !bgPhotoAutoResumedRef.current.has(j.jobId)
+              );
+              if (needsToken && sealedTokensRef.current.size > 0) {
+                const pageMatch = pagesRef.current.find((p) => p.fbPageId === needsToken.pageId);
+                const accMatch = pageMatch
+                  ? accountsRef.current.find((a) => a.id === pageMatch.accountId)
+                  : undefined;
+                const fbUserId = accMatch?.fbUserId;
+                const sealed = fbUserId ? sealedTokensRef.current.get(fbUserId) : undefined;
+                if (fbUserId && sealed) {
+                  bgPhotoAutoResumedRef.current.add(needsToken.jobId);
+                  await tickPhotoScheduleJob(needsToken.jobId, {
+                    fbUserId,
+                    sealedToken: sealed,
+                  });
+                }
+              }
+            }
+          }
+        } catch {
+          // Silent background retry on next interval
+        } finally {
+          bgPhotoInFlightRef.current = false;
+        }
+      }
+    };
+
+    const initialKick = window.setTimeout(() => void tickBackgroundQueues(), 1500);
+    const pollId = window.setInterval(() => void tickBackgroundQueues(), 20_000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(initialKick);
+      window.clearInterval(pollId);
+    };
+  }, [loading, user.uid]);
 
   const handlePagesUpdated = useCallback(
     (nextPages: FbPage[]) => {

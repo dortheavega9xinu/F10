@@ -723,7 +723,7 @@ export function PostSection({
         setReelJobsError(
           err instanceof Error
             ? err.message
-            : 'Could not advance Reel schedule queue. Click Run now to retry.'
+            : 'Temporary error advancing Reel schedule queue. Retrying automatically…'
         );
         void loadReelServerJobs(true);
       })
@@ -754,6 +754,51 @@ export function PostSection({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasActiveReelServerJobs]);
+
+  const autoResumedReelJobsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (sealedTokens.size > 0) {
+      autoResumedReelJobsRef.current.clear();
+    }
+  }, [sealedTokens]);
+
+  useEffect(() => {
+    if (sealedTokens.size === 0 || reelTickInFlightRef.current) return;
+    const candidate = reelServerJobs.find(
+      (j) =>
+        j.pendingCount > 0 &&
+        j.status === 'needs_token' &&
+        !autoResumedReelJobsRef.current.has(j.jobId)
+    );
+    if (!candidate) return;
+    const seen = new Set<string>();
+    const accountsForTick: Array<{ fbUserId: string; sealedToken: string }> = [];
+    for (const it of candidate.items) {
+      if (it.status !== 'pending' || !it.fbUserId || seen.has(it.fbUserId)) continue;
+      const sealed = sealedTokens.get(it.fbUserId);
+      if (sealed) {
+        seen.add(it.fbUserId);
+        accountsForTick.push({ fbUserId: it.fbUserId, sealedToken: sealed });
+      }
+    }
+    if (accountsForTick.length === 0) return;
+    autoResumedReelJobsRef.current.add(candidate.jobId);
+    reelTickInFlightRef.current = true;
+    void tickReelScheduleJob(candidate.jobId, accountsForTick)
+      .then((res) => {
+        if (!mountedRef.current) return;
+        setReelServerJobs((prev) => prev.map((j) => (j.jobId === res.job.jobId ? res.job : j)));
+        setReelJobsError('');
+        void syncReelJobsToHistory([res.job]);
+      })
+      .catch(() => {
+        // Silent; Resume button remains available only if token is truly invalid
+      })
+      .finally(() => {
+        reelTickInFlightRef.current = false;
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reelServerJobs, sealedTokens]);
 
   useEffect(() => {
     if (!previewItem) return;
@@ -2679,24 +2724,6 @@ export function PostSection({
                             <span>Resume</span>
                           </button>
                         )}
-                        {job.pendingCount > 0 &&
-                          (job.status === 'queued' ||
-                            job.status === 'rate_limited' ||
-                            (job.status === 'processing' && (job.processingUntil ?? 0) <= nowTick)) && (
-                            <button
-                              type="button"
-                              disabled={busyReelJobId === job.jobId || reelTickInFlightRef.current}
-                              onClick={() => runReelTick(job.jobId, { force: true, showBusy: true })}
-                              className="min-h-[32px] px-3 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-xs font-semibold text-white inline-flex items-center gap-1.5 disabled:opacity-50"
-                            >
-                              {busyReelJobId === job.jobId ? (
-                                <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
-                              ) : (
-                                <Play className="w-3 h-3" aria-hidden="true" />
-                              )}
-                              <span>Run now</span>
-                            </button>
-                          )}
                         <button
                           type="button"
                           onClick={() => setExpandedReelJobId(isExpanded ? null : job.jobId)}

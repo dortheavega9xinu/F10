@@ -15,7 +15,6 @@ import {
   ImagePlus,
   Layers,
   Loader2,
-  Play,
   RefreshCw,
   RotateCcw,
   Trash2,
@@ -691,7 +690,7 @@ export function ImagePostSection({
         setJobsError(
           err instanceof Error
             ? err.message
-            : 'Could not advance photo schedule queue. Click Run now to retry.'
+            : 'Temporary error advancing photo schedule queue. Retrying automatically…'
         );
         void loadServerJobs(true);
       })
@@ -721,6 +720,46 @@ export function ImagePostSection({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasActiveServerJobs]);
+
+  const autoResumedPhotoJobsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (sealedTokens.size > 0) {
+      autoResumedPhotoJobsRef.current.clear();
+    }
+  }, [sealedTokens]);
+
+  useEffect(() => {
+    if (sealedTokens.size === 0 || photoTickInFlightRef.current) return;
+    const candidate = serverJobs.find(
+      (j) =>
+        j.pendingCount > 0 &&
+        j.status === 'needs_token' &&
+        !autoResumedPhotoJobsRef.current.has(j.jobId)
+    );
+    if (!candidate) return;
+    const pageMatch = pages.find((p) => p.fbPageId === candidate.pageId);
+    const accMatch = pageMatch ? accountById.get(pageMatch.accountId) : undefined;
+    const fbUserId = accMatch?.fbUserId;
+    const sealed = fbUserId ? sealedTokens.get(fbUserId) : undefined;
+    if (!fbUserId || !sealed) return;
+    autoResumedPhotoJobsRef.current.add(candidate.jobId);
+    photoTickInFlightRef.current = true;
+    void tickPhotoScheduleJob(candidate.jobId, {
+      fbUserId,
+      sealedToken: sealed,
+    })
+      .then((res) => {
+        setServerJobs((prev) => prev.map((j) => (j.jobId === res.job.jobId ? res.job : j)));
+        setJobsError('');
+      })
+      .catch(() => {
+        // Silent; Resume remains available only if token is truly invalid
+      })
+      .finally(() => {
+        photoTickInFlightRef.current = false;
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [serverJobs, sealedTokens, pages, accountById]);
 
   // Keep timeSlots length synced with postsPerDay
   const handlePostsPerDayChange = (nextCount: number) => {
@@ -1860,24 +1899,6 @@ export function ImagePostSection({
                           <span>Resume</span>
                         </button>
                       )}
-                      {job.pendingCount > 0 &&
-                        (job.status === 'queued' ||
-                          job.status === 'rate_limited' ||
-                          (job.status === 'processing' && (job.processingUntil ?? 0) <= nowTick)) && (
-                          <button
-                            type="button"
-                            disabled={busyJobId === job.jobId || photoTickInFlightRef.current}
-                            onClick={() => runPhotoTick(job.jobId, { force: true, showBusy: true })}
-                            className="min-h-[32px] px-3 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-xs font-semibold text-white inline-flex items-center gap-1.5 disabled:opacity-50"
-                          >
-                            {busyJobId === job.jobId ? (
-                              <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
-                            ) : (
-                              <Play className="w-3 h-3" aria-hidden="true" />
-                            )}
-                            <span>Run now</span>
-                          </button>
-                        )}
                       <button
                         type="button"
                         onClick={() => setExpandedJobId(isExpanded ? null : job.jobId)}
