@@ -13,6 +13,7 @@ import {
   CheckCircle2,
   ChevronDown,
   Clock,
+  CloudUpload,
   Copy,
   ExternalLink,
   Eye,
@@ -22,6 +23,7 @@ import {
   Link2,
   Loader2,
   Play,
+  RefreshCw,
   RotateCcw,
   Send,
   ShieldCheck,
@@ -37,12 +39,16 @@ import { CustomSelect } from '../ui/CustomSelect';
 import {
   deleteR2Object,
   deleteReelPost,
+  deleteReelScheduleJob,
+  enqueueReelScheduleJob,
   fetchR2Status,
   fetchReelPosts,
+  fetchReelScheduleJobs,
   MetaTokenError,
   publishReelFromR2Url,
   recordReelPost,
   saveSealedToken,
+  tickReelScheduleJob,
   updateFbAccountStatus,
   uploadVideoToR2,
   type FbAccount,
@@ -50,6 +56,7 @@ import {
   type R2StatusInfo,
   type ReelPost,
   type ReelPostStatus,
+  type ReelQueueJob,
 } from '../../workspaceApi';
 
 interface PostSectionProps {
@@ -154,6 +161,20 @@ function formatScheduleSlot(unixSec: number): string {
     minute: '2-digit',
     hour12: false,
   });
+}
+
+function formatRelativeWait(targetMs: number, nowMs: number): string {
+  const sec = Math.max(0, Math.ceil((targetMs - nowMs) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const mins = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  if (mins < 60) return `${mins}m ${String(remSec).padStart(2, '0')}s`;
+  const hrs = Math.floor(mins / 60);
+  const remMin = mins % 60;
+  if (hrs < 24) return `${hrs}h ${remMin}m`;
+  const days = Math.floor(hrs / 24);
+  const remHr = hrs % 24;
+  return `${days}d ${remHr}h`;
 }
 
 function buildReelScheduleTimestamps(params: {
@@ -456,12 +477,24 @@ export function PostSection({
   // Lightbox video preview modal state
   const [previewItem, setPreviewItem] = useState<QueuedVideoItem | null>(null);
 
+  // Persistent R2 slow Reel schedule queue state
+  const [reelServerJobs, setReelServerJobs] = useState<ReelQueueJob[]>([]);
+  const [reelJobsLoading, setReelJobsLoading] = useState(false);
+  const [reelJobsError, setReelJobsError] = useState('');
+  const [reelCronConfigured, setReelCronConfigured] = useState(true);
+  const [reelPersistentKeyConfigured, setReelPersistentKeyConfigured] = useState(true);
+  const [enqueuingReelSchedule, setEnqueuingReelSchedule] = useState(false);
+  const [expandedReelJobId, setExpandedReelJobId] = useState<string | null>(null);
+  const [busyReelJobId, setBusyReelJobId] = useState<string | null>(null);
+  const reelTickInFlightRef = useRef(false);
+
   // Confirmation modal for all remove/delete/cancel actions
   const [pendingConfirm, setPendingConfirm] = useState<
     | { kind: 'remove_video'; itemId: string; fileName: string }
     | { kind: 'delete_history'; postId: string; pageName: string }
     | { kind: 'cancel_batch'; waitingCount: number }
     | { kind: 'clear_done'; count: number }
+    | { kind: 'delete_reel_job'; jobId: string; pendingCount: number; storedVideoCount: number }
     | null
   >(null);
 
@@ -501,15 +534,25 @@ export function PostSection({
     [scheduledJobs]
   );
 
-  // 1-second ticker only while Spam Shield has waiting/active jobs
+  const hasActiveReelServerJobs = useMemo(
+    () =>
+      reelServerJobs.some(
+        (j) =>
+          j.pendingCount > 0 &&
+          (j.status === 'queued' || j.status === 'processing' || j.status === 'rate_limited')
+      ),
+    [reelServerJobs]
+  );
+
+  // 1-second ticker while Spam Shield OR backend slow Reel queue is counting down
   useEffect(() => {
-    if (!batchActive && !hasWaitingScheduledJobs) return;
+    if (!batchActive && !hasWaitingScheduledJobs && !hasActiveReelServerJobs) return;
     setNowTick(Date.now());
     const id = window.setInterval(() => setNowTick(Date.now()), 1000);
     return () => window.clearInterval(id);
-  }, [batchActive, hasWaitingScheduledJobs]);
+  }, [batchActive, hasWaitingScheduledJobs, hasActiveReelServerJobs]);
 
-  // Warn before closing tab if scheduled posts are still pending
+  // Warn before closing tab only for in-browser Spam Shield posts (NOT for R2-queued Reels!)
   useEffect(() => {
     if (!hasWaitingScheduledJobs && !batchActive) return;
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
@@ -520,18 +563,92 @@ export function PostSection({
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, [hasWaitingScheduledJobs, batchActive]);
 
+  const syncReelJobsToHistory = async (jobs: ReelQueueJob[]) => {
+    const syncKey = `f10_reel_qsync_${userId}`;
+    let seenList: string[] = [];
+    try {
+      const raw = window.localStorage.getItem(syncKey);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) seenList = parsed.filter((x) => typeof x === 'string');
+      }
+    } catch {
+      seenList = [];
+    }
+    const seen = new Set(seenList);
+    let addedAny = false;
+
+    for (const job of jobs) {
+      for (const it of job.items) {
+        if (it.status !== 'scheduled' && it.status !== 'error') continue;
+        const marker = `${job.jobId}:${it.id}:${it.status}`;
+        if (seen.has(marker)) continue;
+        seen.add(marker);
+        addedAny = true;
+        await recordReelPost(userId, {
+          accountId: it.accountId,
+          pageDocId: it.pageDocId,
+          fbPageId: it.pageId,
+          pageName: it.pageName,
+          ...(it.videoId ? { videoId: it.videoId } : {}),
+          caption: it.caption,
+          fileName: it.fileName,
+          ...(it.permalinkUrl ? { permalinkUrl: it.permalinkUrl } : {}),
+          status: it.status === 'scheduled' ? 'scheduled' : 'failed',
+          ...(it.error ? { errorMessage: it.error } : {}),
+        }).catch(() => {});
+      }
+    }
+
+    if (addedAny) {
+      try {
+        window.localStorage.setItem(syncKey, JSON.stringify(Array.from(seen).slice(-250)));
+      } catch {
+        // Ignore quota errors
+      }
+      if (mountedRef.current) {
+        void refreshHistoryQuietly();
+      }
+    }
+  };
+
+  const loadReelServerJobs = async (silent = false) => {
+    if (!silent) setReelJobsLoading(true);
+    try {
+      const res = await fetchReelScheduleJobs();
+      if (!mountedRef.current) return;
+      setReelServerJobs(res.jobs);
+      setReelCronConfigured(res.cronConfigured);
+      setReelPersistentKeyConfigured(res.persistentKeyConfigured);
+      setReelJobsError('');
+      void syncReelJobsToHistory(res.jobs);
+    } catch (err) {
+      if (!mountedRef.current || silent) return;
+      setReelJobsError(err instanceof Error ? err.message : 'Could not load Reel queue jobs.');
+    } finally {
+      if (!silent && mountedRef.current) setReelJobsLoading(false);
+    }
+  };
+
   useEffect(() => {
     let active = true;
     const loadInitial = async () => {
       setHistoryLoading(true);
       try {
-        const [rows, status] = await Promise.all([
+        const [rows, status, reelJobsRes] = await Promise.all([
           fetchReelPosts(userId),
           fetchR2Status(),
+          fetchReelScheduleJobs().catch(() => null),
         ]);
         if (active) {
           setHistory(rows);
           setR2Status(status);
+          if (reelJobsRes) {
+            setReelServerJobs(reelJobsRes.jobs);
+            setReelCronConfigured(reelJobsRes.cronConfigured);
+            setReelPersistentKeyConfigured(reelJobsRes.persistentKeyConfigured);
+            void syncReelJobsToHistory(reelJobsRes.jobs);
+          }
         }
       } catch {
         // Keep history empty if fetch fails
@@ -543,7 +660,42 @@ export function PostSection({
     return () => {
       active = false;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [userId]);
+
+  // Gently poll & nudge active Reel queue jobs while tab is open
+  useEffect(() => {
+    if (!hasActiveReelServerJobs) return;
+    const pollId = window.setInterval(() => {
+      if (!mountedRef.current || reelTickInFlightRef.current) return;
+      const now = Date.now();
+      const readyJob = reelServerJobs.find(
+        (j) =>
+          j.pendingCount > 0 &&
+          (j.status === 'queued' || j.status === 'rate_limited') &&
+          j.nextAttemptAt <= now
+      );
+      if (readyJob) {
+        reelTickInFlightRef.current = true;
+        void tickReelScheduleJob(readyJob.jobId)
+          .then((res) => {
+            if (!mountedRef.current) return;
+            setReelServerJobs((prev) =>
+              prev.map((j) => (j.jobId === res.job.jobId ? res.job : j))
+            );
+            void syncReelJobsToHistory([res.job]);
+          })
+          .catch(() => {})
+          .finally(() => {
+            reelTickInFlightRef.current = false;
+          });
+      } else {
+        void loadReelServerJobs(true);
+      }
+    }, 15_000);
+    return () => window.clearInterval(pollId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasActiveReelServerJobs, reelServerJobs]);
 
   useEffect(() => {
     if (!previewItem) return;
@@ -1128,15 +1280,135 @@ export function PostSection({
   };
 
   const handlePublishSingleItem = (item: QueuedVideoItem, onlyFailed = false) => {
-    if (batchRunningRef.current) return;
+    if (batchRunningRef.current || enqueuingReelSchedule) return;
     const planned = plannedReelTimeById.get(item.id)?.unix;
     const jobs = buildJobsForItem(item, onlyFailed, planned);
     if (jobs.length === 0) return;
+    if (publishMode === 'SCHEDULED') {
+      void handleEnqueueScheduledReels(jobs);
+      return;
+    }
     startSpamShieldBatch(jobs);
   };
 
+  const handleEnqueueScheduledReels = async (allJobs: RawPublishJob[]) => {
+    if (allJobs.length === 0 || enqueuingReelSchedule) return;
+
+    const accountsMap = new Map<string, string>();
+    const payloadItems: Array<{
+      objectKey: string;
+      fileName: string;
+      pageId: string;
+      pageDocId: string;
+      pageName: string;
+      accountId: string;
+      fbUserId: string;
+      caption: string;
+      scheduledPublishTime: number;
+    }> = [];
+
+    for (const job of allJobs) {
+      const parentAccount = accountByIdRef.current.get(job.accountId);
+      const fbUserId = parentAccount?.fbUserId ?? '';
+      if (!fbUserId) {
+        onNotify(`Reconnect account for ${job.pageName} in Accounts first.`);
+        onOpenAccounts();
+        return;
+      }
+      const sealed = sealedTokensRef.current.get(fbUserId);
+      if (sealed && !accountsMap.has(fbUserId)) {
+        accountsMap.set(fbUserId, sealed);
+      }
+      payloadItems.push({
+        objectKey: job.objectKey,
+        fileName: job.fileName,
+        pageId: job.fbPageId,
+        pageDocId: job.pageDocId,
+        pageName: job.pageName,
+        accountId: job.accountId,
+        fbUserId,
+        caption: job.caption,
+        scheduledPublishTime: job.scheduledPublishTime ?? Math.floor(Date.now() / 1000) + 3600,
+      });
+    }
+
+    setEnqueuingReelSchedule(true);
+    setReelJobsError('');
+    try {
+      const res = await enqueueReelScheduleJob({
+        accounts: Array.from(accountsMap.entries()).map(([fbUserId, sealedToken]) => ({
+          fbUserId,
+          sealedToken,
+        })),
+        items: payloadItems,
+      });
+
+      setReelServerJobs((prev) => [res.job, ...prev.filter((j) => j.jobId !== res.job.jobId)]);
+      setReelCronConfigured(res.cronConfigured);
+      setReelPersistentKeyConfigured(res.persistentKeyConfigured);
+      setExpandedReelJobId(res.job.jobId);
+
+      // Remove queued video cards from local draft list (videos are now safely stored under reel-queue-media/ in R2!)
+      const queuedItemIds = new Set(allJobs.map((j) => j.itemId));
+      setQueue((prev) => {
+        const keep: QueuedVideoItem[] = [];
+        for (const it of prev) {
+          if (queuedItemIds.has(it.id)) {
+            URL.revokeObjectURL(it.previewUrl);
+          } else {
+            keep.push(it);
+          }
+        }
+        queueRef.current = keep;
+        return keep;
+      });
+
+      onNotify(
+        `Saved ${payloadItems.length} Reel target(s) to persistent R2 storage. They will schedule slowly (1 at a time) until complete.`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not queue Reels on server.';
+      setReelJobsError(msg);
+      onNotify(msg);
+      if (err instanceof MetaTokenError && err.tokenIssue) {
+        onOpenAccounts();
+      }
+    } finally {
+      setEnqueuingReelSchedule(false);
+    }
+  };
+
+  const handleResumeReelJob = async (job: ReelQueueJob) => {
+    const accMap = new Map<string, string>();
+    for (const it of job.items) {
+      if (it.status !== 'pending') continue;
+      if (it.fbUserId && !accMap.has(it.fbUserId)) {
+        const sealed = sealedTokensRef.current.get(it.fbUserId);
+        if (sealed) accMap.set(it.fbUserId, sealed);
+      }
+    }
+    if (accMap.size === 0) {
+      onOpenAccounts();
+      return;
+    }
+    setBusyReelJobId(job.jobId);
+    try {
+      const res = await tickReelScheduleJob(
+        job.jobId,
+        Array.from(accMap.entries()).map(([fbUserId, sealedToken]) => ({ fbUserId, sealedToken }))
+      );
+      setReelServerJobs((prev) => prev.map((j) => (j.jobId === res.job.jobId ? res.job : j)));
+      void syncReelJobsToHistory([res.job]);
+      onNotify('Resumed background Reel queue.');
+    } catch (err) {
+      setReelJobsError(err instanceof Error ? err.message : 'Could not resume Reel queue.');
+    } finally {
+      setBusyReelJobId(null);
+    }
+  };
+
   const handlePublishAll = () => {
-    if (batchRunningRef.current) return;
+    if (batchRunningRef.current || enqueuingReelSchedule) return;
     if (publishMode === 'SCHEDULED' && reelSchedulePlan.overflowCount > 0) {
       onNotify(
         `${reelSchedulePlan.overflowCount} Reel(s) exceed Facebook’s 29-day scheduling limit.`
@@ -1164,6 +1436,13 @@ export function PostSection({
       allJobs.push(...buildJobsForItem(item, false, freshPlan?.timestamps[idx]));
     });
     if (allJobs.length === 0) return;
+
+    // Schedule mode uses persistent R2 storage + ultra-slow multi-day backend queue
+    if (publishMode === 'SCHEDULED') {
+      void handleEnqueueScheduledReels(allJobs);
+      return;
+    }
+
     startSpamShieldBatch(allJobs);
   };
 
@@ -1293,7 +1572,8 @@ export function PostSection({
     ? queue.find((item) => item.id === pickerItemId) ?? null
     : null;
 
-  const isAnyPublishing = batchActive || queue.some((item) => item.isPublishing);
+  const isAnyPublishing =
+    batchActive || enqueuingReelSchedule || queue.some((item) => item.isPublishing);
   const tokenPromptAccount = tokenPromptAccountId
     ? accountById.get(tokenPromptAccountId) ?? null
     : null;
@@ -1616,7 +1896,7 @@ export function PostSection({
                     <span>Reel Schedule Planner</span>
                   </h3>
                   <p className="text-xs text-[#64748B] mt-0.5">
-                    Min 10 min lead time · past / under-10m slots move to +1 hour · Facebook allows up to 30 Reels/day/Page.
+                    Videos stay safely in R2 storage (even 1–2+ days) and schedule very slowly: 1 Reel at a time with 3–15 min spacing &amp; auto-retries on rate limits.
                   </p>
                 </div>
                 <button
@@ -2067,6 +2347,244 @@ export function PostSection({
         </div>
       )}
 
+      {/* Backend Reel Schedule Queue (persisted in R2, slow 1-by-1 multi-day safe) */}
+      {(reelServerJobs.length > 0 || publishMode === 'SCHEDULED' || reelJobsError) && (
+        <section className="rounded-xl border border-[#E2E8F0] bg-white overflow-hidden">
+          <div className="px-4 sm:px-5 py-3.5 border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-display text-base font-bold text-[#0B1220] inline-flex items-center gap-1.5">
+                <CloudUpload className="w-4 h-4 text-[#1D4ED8]" aria-hidden="true" />
+                <span>Backend Reel Queue</span>
+              </h2>
+              <p className="text-xs text-[#64748B] mt-0.5">
+                Stored safely in R2 until Facebook confirms every schedule (1 Reel every 3–15 min; auto-waits hours on rate limits), then deleted automatically.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={reelJobsLoading}
+              onClick={() => void loadReelServerJobs(false)}
+              className="min-h-[34px] px-3 rounded-lg border border-[#DCE3EC] bg-[#F7F9FC] hover:bg-[#EEF3F8] text-xs font-medium text-[#334155] inline-flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${reelJobsLoading ? 'animate-spin' : ''}`} aria-hidden="true" />
+              <span>Refresh</span>
+            </button>
+          </div>
+
+          {!reelPersistentKeyConfigured && (
+            <div className="mx-4 mt-3 rounded-lg border border-[#F59E0B]/35 bg-[#FFFBEB] px-3.5 py-2 text-xs text-[#92400E]">
+              Tip: Set <code className="font-mono">TOKEN_ENCRYPTION_KEY</code> in your server environment so queued Reels stay decryptable across restarts and serverless cold starts.
+            </div>
+          )}
+
+          {!reelCronConfigured && reelServerJobs.some((j) => j.pendingCount > 0) && (
+            <div className="mx-4 mt-3 rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] px-3.5 py-2 text-xs text-[#1E3A8A]">
+              Auto-scheduling runs while the Node server is up or this tab stays open. On Vercel Serverless, set <code className="font-mono">CRON_SECRET</code> and ping <code className="font-mono">/api/cron/reel-queue</code> every 2–5 min so videos drain 24/7 with your browser closed.
+            </div>
+          )}
+
+          {reelJobsError && (
+            <div className="mx-4 mt-3 rounded-lg border border-[#B91C1C]/25 bg-[#FEF2F2] px-3.5 py-2 text-xs text-[#B91C1C]">
+              {reelJobsError}
+            </div>
+          )}
+
+          {reelServerJobs.length === 0 ? (
+            <div className="px-5 py-8 text-center">
+              <p className="text-xs font-medium text-[#334155]">No queued Reel batches yet</p>
+              <p className="mt-1 text-xs text-[#64748B]">
+                Upload videos above, switch to Schedule mode, and click Schedule Posts to queue them safely in R2 storage.
+              </p>
+            </div>
+          ) : (
+            <div className="divide-y divide-[#E2E8F0]">
+              {reelServerJobs.map((job) => {
+                const isExpanded = expandedReelJobId === job.jobId;
+                const pct =
+                  job.totalCount > 0
+                    ? Math.round(((job.scheduledCount + job.errorCount) / job.totalCount) * 100)
+                    : 0;
+                const isWaitingNext =
+                  (job.status === 'queued' || job.status === 'rate_limited') &&
+                  job.nextAttemptAt > nowTick;
+                const isFinished =
+                  job.status === 'completed' || job.status === 'completed_with_errors';
+                const pagesSummary =
+                  job.pageNames.length <= 2
+                    ? job.pageNames.join(', ')
+                    : `${job.pageNames[0]} + ${job.pageNames.length - 1} pages`;
+
+                return (
+                  <div key={job.jobId} className="p-4 sm:px-5 space-y-2.5">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-semibold text-[#0B1220] truncate">
+                            {pagesSummary || 'Reel Schedule Batch'}
+                          </span>
+                          <span
+                            className={`text-[11px] font-medium inline-flex items-center gap-1 ${
+                              job.status === 'completed'
+                                ? 'text-[#15803D]'
+                                : job.status === 'rate_limited' || job.status === 'needs_token'
+                                ? 'text-[#B45309]'
+                                : job.status === 'completed_with_errors'
+                                ? 'text-[#B91C1C]'
+                                : 'text-[#1D4ED8]'
+                            }`}
+                          >
+                            {job.status === 'processing' && (
+                              <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                            )}
+                            {job.status === 'queued' && (
+                              <Clock className="w-3 h-3" aria-hidden="true" />
+                            )}
+                            {job.status === 'completed' && (
+                              <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
+                            )}
+                            {(job.status === 'rate_limited' || job.status === 'needs_token') && (
+                              <AlertTriangle className="w-3 h-3" aria-hidden="true" />
+                            )}
+                            {job.status === 'completed_with_errors' && (
+                              <XCircle className="w-3 h-3" aria-hidden="true" />
+                            )}
+                            <span>
+                              {job.status === 'processing'
+                                ? 'Uploading Reel to Facebook...'
+                                : job.status === 'queued'
+                                ? isWaitingNext
+                                  ? `Slow queue · next Reel in ${formatRelativeWait(job.nextAttemptAt, nowTick)}`
+                                  : 'Starting next Reel...'
+                                : job.status === 'rate_limited'
+                                ? isWaitingNext
+                                  ? `Rate-limit pause · retrying in ${formatRelativeWait(job.nextAttemptAt, nowTick)}`
+                                  : 'Retrying slowly...'
+                                : job.status === 'needs_token'
+                                ? 'Needs token refresh'
+                                : job.status === 'completed'
+                                ? 'Completed · storage cleaned'
+                                : 'Finished with errors'}
+                            </span>
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-[11px] font-mono text-[#64748B] tabular-nums">
+                          {job.scheduledCount}/{job.totalCount} scheduled
+                          {job.pendingCount > 0 ? ` · ${job.pendingCount} pending` : ''}
+                          {job.storedVideoCount > 0 ? ` · ${job.storedVideoCount} video(s) in R2` : ''}
+                          {job.errorCount > 0 ? ` · ${job.errorCount} failed` : ''}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {job.status === 'needs_token' && (
+                          <button
+                            type="button"
+                            disabled={busyReelJobId === job.jobId}
+                            onClick={() => void handleResumeReelJob(job)}
+                            className="min-h-[32px] px-3 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-xs font-semibold text-white inline-flex items-center gap-1.5 disabled:opacity-50"
+                          >
+                            <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                            <span>Resume</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setExpandedReelJobId(isExpanded ? null : job.jobId)}
+                          className="min-h-[32px] px-2.5 rounded-lg border border-[#E2E8F0] bg-[#F7F9FC] hover:bg-[#EEF3F8] text-xs font-medium text-[#334155] inline-flex items-center gap-1"
+                        >
+                          <span>Details</span>
+                          <ChevronDown
+                            className={`w-3.5 h-3.5 transition-transform ${isExpanded ? 'rotate-180' : ''}`}
+                            aria-hidden="true"
+                          />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyReelJobId === job.jobId}
+                          aria-label={isFinished ? 'Remove job log' : 'Cancel Reel queue'}
+                          onClick={() =>
+                            setPendingConfirm({
+                              kind: 'delete_reel_job',
+                              jobId: job.jobId,
+                              pendingCount: job.pendingCount,
+                              storedVideoCount: job.storedVideoCount,
+                            })
+                          }
+                          className="min-h-[32px] w-8 rounded-lg border border-[#E2E8F0] bg-white hover:bg-[#FEF2F2] hover:border-[#B91C1C]/30 hover:text-[#B91C1C] text-[#64748B] inline-flex items-center justify-center disabled:opacity-50"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="h-1.5 rounded-full bg-[#EEF3F8] overflow-hidden">
+                      <div
+                        className={`h-full transition-all duration-300 ${
+                          job.status === 'completed'
+                            ? 'bg-[#15803D]'
+                            : job.status === 'rate_limited' || job.status === 'needs_token'
+                            ? 'bg-[#D97706]'
+                            : job.status === 'completed_with_errors'
+                            ? 'bg-[#B91C1C]'
+                            : 'bg-[#1D4ED8]'
+                        }`}
+                        style={{ width: `${Math.max(isFinished ? 100 : 4, pct)}%` }}
+                      />
+                    </div>
+
+                    {job.rateLimitMessage && (
+                      <p className="text-[11px] text-[#92400E] bg-[#FFFBEB] border border-[#F59E0B]/25 rounded-md px-2.5 py-1.5">
+                        {job.rateLimitMessage}
+                      </p>
+                    )}
+
+                    {isExpanded && (
+                      <div className="pt-2 space-y-1.5 max-h-[280px] overflow-y-auto pr-1">
+                        {job.items.map((it, idx) => (
+                          <div
+                            key={it.id}
+                            className="rounded-lg border border-[#E2E8F0] bg-[#FAFBFD] px-3 py-2 flex items-center justify-between gap-3 text-[11px]"
+                          >
+                            <div className="min-w-0">
+                              <p className="font-medium text-[#0B1220] truncate">
+                                #{idx + 1} · {it.fileName} → <span className="text-[#334155]">{it.pageName}</span>
+                              </p>
+                              <p className="font-mono text-[#64748B] truncate">
+                                {formatScheduleSlot(it.scheduledPublishTime)}
+                                {it.adjustedFrom ? ' (moved to +1 hr)' : ''}
+                                {it.attempts > 0 ? ` · tries: ${it.attempts}` : ''}
+                              </p>
+                              {it.error && (
+                                <p className="text-[#B45309] truncate mt-0.5">{it.error}</p>
+                              )}
+                            </div>
+                            <span
+                              className={`shrink-0 font-semibold ${
+                                it.status === 'scheduled'
+                                  ? 'text-[#15803D]'
+                                  : it.status === 'error'
+                                  ? 'text-[#B91C1C]'
+                                  : 'text-[#1D4ED8]'
+                              }`}
+                            >
+                              {it.status === 'scheduled'
+                                ? 'Scheduled'
+                                : it.status === 'error'
+                                ? 'Failed'
+                                : 'Queued'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Recent Posts History */}
       <div className="rounded-xl border border-[#E2E8F0] bg-white overflow-hidden">
         <div className="px-5 py-4 border-b border-[#E2E8F0] flex items-center justify-between gap-3">
@@ -2182,7 +2700,7 @@ export function PostSection({
               )}
               <span className="inline-flex items-center gap-1 text-[#15803D] font-medium">
                 <ShieldCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>10m random</span>
+                <span>{publishMode === 'SCHEDULED' ? 'Slow R2 queue' : '10m random'}</span>
               </span>
               {queueStats.completedItems > 0 && (
                 <button
@@ -2235,7 +2753,12 @@ export function PostSection({
                 onClick={handlePublishAll}
                 className="min-h-[40px] px-4 sm:px-5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:bg-[#94A3B8] text-xs sm:text-sm font-semibold text-white inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
               >
-                {batchActive ? (
+                {enqueuingReelSchedule ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                    <span>Saving to R2 queue...</span>
+                  </>
+                ) : batchActive ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
                     <span className="tabular-nums">
@@ -2253,7 +2776,7 @@ export function PostSection({
                       {publishMode === 'DRAFT'
                         ? 'Save'
                         : publishMode === 'SCHEDULED'
-                        ? 'Schedule'
+                        ? 'Queue'
                         : 'Publish'}
                       {queueStats.readyTargets > 0 ? ` ${queueStats.readyTargets}` : ''}{' '}
                       {queueStats.readyTargets === 1 ? 'Post' : 'Posts'}
@@ -2328,6 +2851,10 @@ export function PostSection({
             ? 'Cancel remaining posts?'
             : pendingConfirm?.kind === 'clear_done'
             ? 'Clear completed videos?'
+            : pendingConfirm?.kind === 'delete_reel_job'
+            ? pendingConfirm.pendingCount > 0
+              ? 'Cancel background Reel queue?'
+              : 'Remove completed job log?'
             : 'Confirm'
         }
         description={
@@ -2339,6 +2866,10 @@ export function PostSection({
             ? `${pendingConfirm.waitingCount} waiting post(s) in this batch will be stopped. Spam Shield remains always on for future publishes.`
             : pendingConfirm?.kind === 'clear_done'
             ? `Remove ${pendingConfirm.count} completed video card(s) from your current queue?`
+            : pendingConfirm?.kind === 'delete_reel_job'
+            ? pendingConfirm.pendingCount > 0
+              ? `Cancel ${pendingConfirm.pendingCount} pending Reel(s) and immediately delete ${pendingConfirm.storedVideoCount} stored video file(s) from R2? Reels already scheduled on Facebook stay intact.`
+              : 'Remove this finished queue record? Reels already scheduled on Facebook are unaffected.'
             : ''
         }
         confirmLabel={
@@ -2348,12 +2879,18 @@ export function PostSection({
             ? 'Delete log'
             : pendingConfirm?.kind === 'cancel_batch'
             ? 'Cancel remaining'
+            : pendingConfirm?.kind === 'delete_reel_job'
+            ? pendingConfirm.pendingCount > 0
+              ? 'Cancel & clean'
+              : 'Remove log'
             : 'Clear done'
         }
         tone={pendingConfirm?.kind === 'cancel_batch' ? 'warning' : 'danger'}
         busy={
           pendingConfirm?.kind === 'delete_history'
             ? deletingId === pendingConfirm.postId
+            : pendingConfirm?.kind === 'delete_reel_job'
+            ? busyReelJobId === pendingConfirm.jobId
             : false
         }
         onCancel={() => setPendingConfirm(null)}
@@ -2371,6 +2908,22 @@ export function PostSection({
           } else if (target.kind === 'clear_done') {
             handleClearCompleted();
             setPendingConfirm(null);
+          } else if (target.kind === 'delete_reel_job') {
+            setBusyReelJobId(target.jobId);
+            void deleteReelScheduleJob(target.jobId)
+              .then(() => {
+                setReelServerJobs((prev) => prev.filter((j) => j.jobId !== target.jobId));
+                onNotify('Reel queue canceled and stored videos cleaned from R2.');
+              })
+              .catch((err) => {
+                setReelJobsError(
+                  err instanceof Error ? err.message : 'Could not cancel Reel queue.'
+                );
+              })
+              .finally(() => {
+                setBusyReelJobId(null);
+                setPendingConfirm(null);
+              });
           }
         }}
       />

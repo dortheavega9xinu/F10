@@ -173,11 +173,11 @@ F10 automatically deletes temporary videos from R2 right after every target Page
 | `R2_SECRET_ACCESS_KEY` | **Yes** | R2 API Token Secret Access Key |
 | `R2_BUCKET_NAME` | **Yes** | R2 bucket name (e.g. `f10-reels`) |
 | `R2_PUBLIC_BASE_URL` | Optional | Leave blank for private bucket (recommended) |
-| `CRON_SECRET` | Recommended | Random secret to protect `GET /api/cron/photo-queue` (lets Vercel Cron or a free external cron drain queued **Image Post** batches with your browser closed) |
+| `CRON_SECRET` | Recommended | Random secret to protect `GET /api/cron/photo-queue` and `GET /api/cron/reel-queue` (lets Vercel Cron or a free external cron drain queued **Image Post** and **Reel Schedule** batches with your browser closed) |
 
 > **Apply to:** `Production` (and `Preview` if you use preview deployments).
 
-> **Image Post Background Queue (optional on Vercel):** Queued photos stay safely in R2 under `images/` until Facebook confirms each schedule, then auto-delete. To keep draining rate-limited batches even when no browser tab is open, point a cron service (every 1–2 min) at `GET https://<your-domain>/api/cron/photo-queue` with header `Authorization: Bearer <CRON_SECRET>`. *(Keep your R2 1-day lifecycle rule scoped strictly to `reels/` so queued `images/` and `photo-jobs/` are never deleted prematurely.)*
+> **Background Queues (Image Post & Slow Reel Schedule):** Queued photos (`images/`) and scheduled Reels (`reel-queue-media/`) stay safely in R2 for days until Facebook confirms each schedule, then auto-delete. To keep draining rate-limited batches 24/7 even when no browser tab is open, point a cron service at `GET https://<your-domain>/api/cron/photo-queue` (every 1–2 min) and `GET https://<your-domain>/api/cron/reel-queue` (every 2–5 min) with header `Authorization: Bearer <CRON_SECRET>`. *(Keep your R2 1-day lifecycle rule scoped strictly to `reels/` so queued `images/`, `reel-queue-media/`, `photo-jobs/`, and `reel-jobs/` are never deleted prematurely.)*
 
 5. **Redeploy** from **Deployments → ... → Redeploy** after adding or changing any environment variable (env changes only take effect on a new deploy).
 6. **Custom Domain (optional):**

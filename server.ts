@@ -54,21 +54,22 @@ async function createServer() {
     console.log(`F10 server listening on port ${port}`);
   });
 
-  // Gently drain queued Image Post jobs in the background on long-lived Node servers
-  const runSweep = (app.locals as { runPhotoQueueSweep?: () => Promise<unknown> })
-    .runPhotoQueueSweep;
-  if (typeof runSweep === 'function') {
+  // Gently drain queued Image Post & Reel Schedule jobs in the background on long-lived Node servers
+  const locals = app.locals as {
+    runPhotoQueueSweep?: () => Promise<unknown>;
+    runReelQueueSweep?: () => Promise<unknown>;
+  };
+  if (typeof locals.runPhotoQueueSweep === 'function' || typeof locals.runReelQueueSweep === 'function') {
     let sweepInFlight = false;
     const timer = setInterval(() => {
       if (sweepInFlight) return;
       sweepInFlight = true;
-      void runSweep()
-        .catch(() => {
-          // Individual job errors are stored safely inside each job manifest
-        })
-        .finally(() => {
-          sweepInFlight = false;
-        });
+      Promise.allSettled([
+        locals.runPhotoQueueSweep ? locals.runPhotoQueueSweep() : Promise.resolve(),
+        locals.runReelQueueSweep ? locals.runReelQueueSweep() : Promise.resolve(),
+      ]).finally(() => {
+        sweepInFlight = false;
+      });
     }, 30_000);
     timer.unref?.();
   }

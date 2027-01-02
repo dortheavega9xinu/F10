@@ -1728,6 +1728,8 @@ export async function fetchReelPosts(userId: string): Promise<ReelPost[]> {
         status:
           d.status === 'draft'
             ? 'draft'
+            : d.status === 'scheduled'
+            ? 'scheduled'
             : d.status === 'failed'
             ? 'failed'
             : 'published',
@@ -2280,5 +2282,188 @@ export async function deletePhotoScheduleJob(jobId: string): Promise<void> {
     }
     const errBody = payload as { error?: string } | null;
     throw new Error(errBody?.error || `Could not remove background job (HTTP ${res.status}).`);
+  }
+}
+
+export type ReelQueueItemStatus = 'pending' | 'scheduled' | 'error';
+export type ReelQueueJobStatus =
+  | 'queued'
+  | 'processing'
+  | 'rate_limited'
+  | 'needs_token'
+  | 'completed'
+  | 'completed_with_errors';
+
+export interface ReelQueueJobItem {
+  id: string;
+  fileName: string;
+  pageId: string;
+  pageDocId: string;
+  pageName: string;
+  accountId: string;
+  fbUserId: string;
+  caption: string;
+  scheduledPublishTime: number;
+  adjustedFrom: number | null;
+  status: ReelQueueItemStatus;
+  attempts: number;
+  videoId: string | null;
+  permalinkUrl: string | null;
+  error: string | null;
+  lastAttemptAt: number | null;
+  completedAt: number | null;
+}
+
+export interface ReelQueueJob {
+  jobId: string;
+  pageNames: string[];
+  status: ReelQueueJobStatus;
+  createdAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+  nextAttemptAt: number;
+  rateLimitMessage: string | null;
+  totalCount: number;
+  scheduledCount: number;
+  pendingCount: number;
+  errorCount: number;
+  storedVideoCount: number;
+  items: ReelQueueJobItem[];
+}
+
+export async function enqueueReelScheduleJob(params: {
+  accounts: Array<{ fbUserId: string; sealedToken: string }>;
+  items: Array<{
+    objectKey: string;
+    fileName: string;
+    pageId: string;
+    pageDocId: string;
+    pageName: string;
+    accountId: string;
+    fbUserId: string;
+    caption: string;
+    scheduledPublishTime: number;
+  }>;
+}): Promise<{
+  job: ReelQueueJob;
+  cronConfigured: boolean;
+  persistentKeyConfigured: boolean;
+}> {
+  const idToken = await getFreshFirebaseIdToken();
+  const res = await fetch('/api/meta/reels/enqueue', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(params),
+  });
+
+  let payload: unknown = null;
+  try {
+    payload = await res.json();
+  } catch {
+    payload = null;
+  }
+
+  if (!res.ok) {
+    const errBody = payload as { error?: string; tokenIssue?: boolean } | null;
+    const msg =
+      errBody?.error || `Could not queue Reel schedule batch (HTTP ${res.status}).`;
+    if (errBody?.tokenIssue) {
+      throw new MetaTokenError(msg, true);
+    }
+    throw new Error(msg);
+  }
+
+  const ok = payload as {
+    job: ReelQueueJob;
+    cronConfigured?: boolean;
+    persistentKeyConfigured?: boolean;
+  };
+  return {
+    job: ok.job,
+    cronConfigured: Boolean(ok.cronConfigured),
+    persistentKeyConfigured: Boolean(ok.persistentKeyConfigured),
+  };
+}
+
+export async function fetchReelScheduleJobs(): Promise<{
+  jobs: ReelQueueJob[];
+  cronConfigured: boolean;
+  persistentKeyConfigured: boolean;
+}> {
+  const idToken = await getFreshFirebaseIdToken();
+  const res = await fetch('/api/meta/reels/jobs', {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+    },
+  });
+  let payload: unknown = null;
+  try {
+    payload = await res.json();
+  } catch {
+    payload = null;
+  }
+  if (!res.ok) {
+    const errBody = payload as { error?: string } | null;
+    throw new Error(errBody?.error || `Could not load background Reel queue (HTTP ${res.status}).`);
+  }
+  const data = payload as {
+    jobs?: ReelQueueJob[];
+    cronConfigured?: boolean;
+    persistentKeyConfigured?: boolean;
+  };
+  return {
+    jobs: Array.isArray(data.jobs) ? data.jobs : [],
+    cronConfigured: Boolean(data.cronConfigured),
+    persistentKeyConfigured: Boolean(data.persistentKeyConfigured),
+  };
+}
+
+export async function tickReelScheduleJob(
+  jobId: string,
+  accounts?: Array<{ fbUserId: string; sealedToken: string }>
+): Promise<{ job: ReelQueueJob; processed: number; rateLimited: boolean }> {
+  const idToken = await getFreshFirebaseIdToken();
+  const res = await fetch(`/api/meta/reels/jobs/${encodeURIComponent(jobId)}/tick`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(accounts && accounts.length > 0 ? { accounts } : {}),
+  });
+  let payload: unknown = null;
+  try {
+    payload = await res.json();
+  } catch {
+    payload = null;
+  }
+  if (!res.ok) {
+    const errBody = payload as { error?: string } | null;
+    throw new Error(errBody?.error || `Could not advance Reel queue job (HTTP ${res.status}).`);
+  }
+  return payload as { job: ReelQueueJob; processed: number; rateLimited: boolean };
+}
+
+export async function deleteReelScheduleJob(jobId: string): Promise<void> {
+  const idToken = await getFreshFirebaseIdToken();
+  const res = await fetch(`/api/meta/reels/jobs/${encodeURIComponent(jobId)}`, {
+    method: 'DELETE',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+    },
+  });
+  if (!res.ok) {
+    let payload: unknown = null;
+    try {
+      payload = await res.json();
+    } catch {
+      payload = null;
+    }
+    const errBody = payload as { error?: string } | null;
+    throw new Error(errBody?.error || `Could not cancel Reel queue job (HTTP ${res.status}).`);
   }
 }

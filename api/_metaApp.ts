@@ -7,6 +7,7 @@ import {
   S3Client,
   PutObjectCommand,
   GetObjectCommand,
+  CopyObjectCommand,
   DeleteObjectCommand,
   ListObjectsV2Command,
 } from '@aws-sdk/client-s3';
@@ -29,6 +30,17 @@ const PHOTO_JOB_TTL_MS = 14 * 24 * 60 * 60 * 1000; // Auto-clean finished manife
 const PHOTO_JOB_LEASE_MS = 90 * 1000; // Lease to prevent concurrent double-processing
 const PHOTO_JOB_SPACING_MS = 1500; // Gentle spacing between Graph API calls
 const PHOTO_JOB_MAX_ATTEMPTS = 12;
+const REEL_JOB_PREFIX = 'reel-jobs/';
+const REEL_QUEUE_MEDIA_PREFIX = 'reel-queue-media/';
+const MAX_REEL_JOB_ITEMS = 100;
+const REEL_JOB_TTL_MS = 14 * 24 * 60 * 60 * 1000; // Auto-clean finished manifests after 14 days
+const REEL_JOB_LEASE_MS = 3 * 60 * 1000; // Lease covers Meta 120s rupload ingestion safely
+const REEL_JOB_MAX_ATTEMPTS = 24; // Patiently waits across 1-2+ days of Meta rate limits
+const REEL_COOLDOWN_DIFF_PAGE_MIN_MS = 3 * 60 * 1000; // 3-5 min between different Pages
+const REEL_COOLDOWN_DIFF_PAGE_MAX_MS = 5 * 60 * 1000;
+const REEL_COOLDOWN_SAME_PAGE_MIN_MS = 10 * 60 * 1000; // 10-15 min between same Page
+const REEL_COOLDOWN_SAME_PAGE_MAX_MS = 15 * 60 * 1000;
+const REEL_BACKOFF_MINUTES = [15, 30, 60, 120, 240, 360, 720]; // Up to 12h per retry
 const R2_PRESIGN_PUT_EXPIRES_SEC = 15 * 60; // 15 min for browser upload
 const R2_PRESIGN_GET_EXPIRES_SEC = 60 * 60; // 60 min for Meta video ingestion
 const REEL_SESSION_TTL_MS = 10 * 60 * 1000; // 10 minutes
@@ -141,7 +153,7 @@ function getSafeImageMimeType(rawType: string): 'image/jpeg' | 'image/png' | 'im
 function isSafeR2ObjectKey(
   uid: string,
   rawKey: unknown,
-  allowedPrefix?: 'reels' | 'images'
+  allowedPrefix?: 'reels' | 'images' | 'reel-queue-media'
 ): string | null {
   if (typeof rawKey !== 'string') return null;
   const trimmed = rawKey.trim();
@@ -149,10 +161,14 @@ function isSafeR2ObjectKey(
   if (trimmed.includes('..') || trimmed.includes('\\') || trimmed.includes('?')) {
     return null;
   }
-  const prefixes: ('reels' | 'images')[] = allowedPrefix ? [allowedPrefix] : ['reels', 'images'];
+  const prefixes: ('reels' | 'images' | 'reel-queue-media')[] = allowedPrefix
+    ? [allowedPrefix]
+    : ['reels', 'images'];
   const matchedPrefix = prefixes.find((p) => trimmed.startsWith(`${p}/${uid}/`));
   if (!matchedPrefix) return null;
-  if (!/^(reels|images)\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+$/.test(trimmed)) return null;
+  if (!/^(reels|images|reel-queue-media)\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+$/.test(trimmed)) {
+    return null;
+  }
   return trimmed;
 }
 
@@ -3575,6 +3591,1000 @@ export function createMetaApiApp(): express.Express {
     }
   );
 
+  // =========================================================================
+  // Server-backed Slow Reel Schedule Queue (persisted in Cloudflare R2)
+  // User uploads videos -> clicks Schedule -> server copies videos to
+  // reel-queue-media/ (safe from 1-day reels/ lifecycle rules!) -> drains
+  // 1 Reel at a time with gentle 3-15 min spacing & multi-day exponential
+  // backoff on Meta rate limits -> deletes each video from R2 once every
+  // target Page referencing it completes.
+  // =========================================================================
+
+  type ReelQueueItemStatus = 'pending' | 'scheduled' | 'error';
+  type ReelQueueJobStatus =
+    | 'queued'
+    | 'processing'
+    | 'rate_limited'
+    | 'needs_token'
+    | 'completed'
+    | 'completed_with_errors';
+
+  interface ReelQueueItemRecord {
+    id: string;
+    fileName: string;
+    objectKey: string; // Stored under reel-queue-media/${uid}/...; cleared after R2 cleanup
+    pageId: string;
+    pageDocId: string;
+    pageName: string;
+    accountId: string;
+    fbUserId: string;
+    caption: string;
+    scheduledPublishTime: number;
+    adjustedFrom?: number;
+    status: ReelQueueItemStatus;
+    attempts: number;
+    videoId?: string | null;
+    permalinkUrl?: string | null;
+    error?: string;
+    lastAttemptAt?: number;
+    completedAt?: number;
+  }
+
+  interface ReelQueueJobRecord {
+    jobId: string;
+    ownerUid: string;
+    sealedPageTokens: Record<string, string>; // Keyed by pageId; AES-256-GCM sealed with AAD; wiped on finish
+    status: ReelQueueJobStatus;
+    createdAt: number;
+    updatedAt: number;
+    completedAt?: number;
+    nextAttemptAt: number;
+    processingUntil: number;
+    rateLimitMessage?: string;
+    lastPageId?: string;
+    items: ReelQueueItemRecord[];
+  }
+
+  const activeReelJobKeys = new Set<string>();
+
+  function reelJobR2Key(uid: string, jobId: string): string {
+    return `${REEL_JOB_PREFIX}${uid}/${jobId}.json`;
+  }
+
+  function randomBetweenMs(minMs: number, maxMs: number): number {
+    const span = Math.max(0, maxMs - minMs);
+    if (span === 0) return minMs;
+    const rand = crypto.randomBytes(4).readUInt32BE(0) / 0x100000000;
+    return Math.round(minMs + rand * span);
+  }
+
+  function getReelRetryWaitMs(attempt: number): number {
+    const idx = Math.max(0, Math.min(REEL_BACKOFF_MINUTES.length - 1, attempt - 1));
+    const baseMs = REEL_BACKOFF_MINUTES[idx] * 60 * 1000;
+    // Small positive jitter (±10%) to avoid thundering herds
+    const jitter = Math.round(baseMs * 0.1 * ((crypto.randomBytes(2).readUInt16BE(0) / 0xffff) * 2 - 1));
+    return Math.max(5 * 60 * 1000, baseMs + jitter);
+  }
+
+  function isMetaRateLimitMessage(message?: string): boolean {
+    if (!message) return false;
+    return /rate\s*limit|too\s*many|limit\s*reached|try\s*again\s*later|temporarily\s*blocked|reduce\s*the\s*amount\s*of\s*data|video\s*upload\s*limit|request\s*limit|throttl|over\s*capacity/i.test(
+      message
+    );
+  }
+
+  function isReelRetryableFailure(
+    status: number,
+    code?: number,
+    message?: string,
+    retriableHint?: boolean
+  ): boolean {
+    if (retriableHint) return true;
+    if (isMetaRateLimitOrTransient(status, code)) return true;
+    if (isMetaRateLimitMessage(message)) return true;
+    return false;
+  }
+
+  function interleaveReelItemsByPage(items: ReelQueueItemRecord[]): ReelQueueItemRecord[] {
+    if (items.length <= 2) return items;
+    const remaining = [...items];
+    const result: ReelQueueItemRecord[] = [];
+    let lastPage = '';
+    while (remaining.length > 0) {
+      let pickIdx = remaining.findIndex((it) => it.pageId !== lastPage);
+      if (pickIdx < 0) pickIdx = 0;
+      const [chosen] = remaining.splice(pickIdx, 1);
+      result.push(chosen);
+      lastPage = chosen.pageId;
+    }
+    return result;
+  }
+
+  function toPublicReelJob(job: ReelQueueJobRecord) {
+    const scheduledCount = job.items.filter((i) => i.status === 'scheduled').length;
+    const pendingCount = job.items.filter((i) => i.status === 'pending').length;
+    const errorCount = job.items.filter((i) => i.status === 'error').length;
+    const uniqueMediaPending = new Set(
+      job.items
+        .filter((i) => i.status === 'pending' && i.objectKey)
+        .map((i) => i.objectKey)
+    ).size;
+    const uniquePages = Array.from(new Set(job.items.map((i) => i.pageName))).filter(Boolean);
+    return {
+      jobId: job.jobId,
+      pageNames: uniquePages,
+      status: job.status,
+      createdAt: job.createdAt,
+      updatedAt: job.updatedAt,
+      completedAt: job.completedAt ?? null,
+      nextAttemptAt: job.nextAttemptAt,
+      rateLimitMessage: job.rateLimitMessage ?? null,
+      totalCount: job.items.length,
+      scheduledCount,
+      pendingCount,
+      errorCount,
+      storedVideoCount: uniqueMediaPending,
+      items: job.items.map((i) => ({
+        id: i.id,
+        fileName: i.fileName,
+        pageId: i.pageId,
+        pageDocId: i.pageDocId,
+        pageName: i.pageName,
+        accountId: i.accountId,
+        fbUserId: i.fbUserId,
+        caption: i.caption,
+        scheduledPublishTime: i.scheduledPublishTime,
+        adjustedFrom: i.adjustedFrom ?? null,
+        status: i.status,
+        attempts: i.attempts,
+        videoId: i.videoId ?? null,
+        permalinkUrl: i.permalinkUrl ?? null,
+        error: i.error ?? null,
+        lastAttemptAt: i.lastAttemptAt ?? null,
+        completedAt: i.completedAt ?? null,
+      })),
+    };
+  }
+
+  async function cleanupReelMediaIfUnreferenced(
+    s3: S3Client,
+    bucketName: string,
+    uid: string,
+    job: ReelQueueJobRecord,
+    targetKey: string
+  ): Promise<void> {
+    if (!targetKey) return;
+    const stillUsed = job.items.some(
+      (it) => it.status === 'pending' && it.objectKey === targetKey
+    );
+    if (stillUsed) return;
+    if (isSafeR2ObjectKey(uid, targetKey, 'reel-queue-media')) {
+      await deleteR2ObjectSafe(s3, bucketName, targetKey);
+    }
+    for (const it of job.items) {
+      if (it.status !== 'pending' && it.objectKey === targetKey) {
+        it.objectKey = '';
+      }
+    }
+  }
+
+  function finalizeReelJobIfDone(job: ReelQueueJobRecord, now: number): boolean {
+    if (job.items.some((i) => i.status === 'pending')) return false;
+    const hasErrors = job.items.some((i) => i.status === 'error');
+    job.status = hasErrors ? 'completed_with_errors' : 'completed';
+    job.completedAt = now;
+    job.updatedAt = now;
+    job.processingUntil = 0;
+    job.nextAttemptAt = 0;
+    job.sealedPageTokens = {};
+    job.rateLimitMessage = undefined;
+    return true;
+  }
+
+  async function processReelJobByKey(
+    s3: S3Client,
+    config: R2Config,
+    jobKey: string
+  ): Promise<{
+    job: ReelQueueJobRecord | null;
+    processed: number;
+    rateLimited: boolean;
+  }> {
+    if (activeReelJobKeys.has(jobKey)) {
+      const current = await readR2Json<ReelQueueJobRecord>(s3, config.bucketName, jobKey);
+      return { job: current, processed: 0, rateLimited: false };
+    }
+
+    activeReelJobKeys.add(jobKey);
+    try {
+      const job = await readR2Json<ReelQueueJobRecord>(s3, config.bucketName, jobKey);
+      if (!job || !job.jobId || !job.ownerUid || !Array.isArray(job.items)) {
+        return { job: null, processed: 0, rateLimited: false };
+      }
+
+      const now = Date.now();
+
+      // Auto-purge finished manifests older than 14 days
+      if (
+        (job.status === 'completed' || job.status === 'completed_with_errors') &&
+        job.completedAt &&
+        now - job.completedAt > REEL_JOB_TTL_MS
+      ) {
+        await deleteR2ObjectSafe(s3, config.bucketName, jobKey);
+        return { job: null, processed: 0, rateLimited: false };
+      }
+
+      if (
+        job.status === 'completed' ||
+        job.status === 'completed_with_errors' ||
+        job.status === 'needs_token'
+      ) {
+        return { job, processed: 0, rateLimited: false };
+      }
+      if (job.nextAttemptAt > now) {
+        return { job, processed: 0, rateLimited: job.status === 'rate_limited' };
+      }
+      if (job.processingUntil > now) {
+        return { job, processed: 0, rateLimited: false };
+      }
+
+      const pendingIdx = job.items.findIndex((it) => it.status === 'pending');
+      if (pendingIdx < 0) {
+        finalizeReelJobIfDone(job, now);
+        await writeR2Json(s3, config.bucketName, jobKey, job);
+        return { job, processed: 0, rateLimited: false };
+      }
+
+      const item = job.items[pendingIdx];
+
+      // Unseal the Page Access Token for this item's Page
+      const sealedToken = job.sealedPageTokens?.[item.pageId];
+      const pageAccessToken = unsealWithAad(
+        `reel-job:${job.ownerUid}:${job.jobId}:${item.pageId}`,
+        sealedToken,
+        4096
+      );
+      if (!pageAccessToken) {
+        job.status = 'needs_token';
+        job.rateLimitMessage = `Saved token for ${item.pageName} could not be decrypted (key rotated or expired). Click Resume to continue remaining Reels.`;
+        job.processingUntil = 0;
+        job.updatedAt = now;
+        await writeR2Json(s3, config.bucketName, jobKey, job);
+        return { job, processed: 0, rateLimited: false };
+      }
+
+      // Claim lease before contacting Meta (at most 1 Reel per run)
+      job.status = 'processing';
+      job.processingUntil = now + REEL_JOB_LEASE_MS;
+      job.rateLimitMessage = undefined;
+      job.updatedAt = now;
+      await writeR2Json(s3, config.bucketName, jobKey, job);
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const minMetaSec = nowSec + 10 * 60;
+      const maxMetaSec = nowSec + 29 * 24 * 60 * 60;
+
+      // Multi-day safety: if a Reel waited in storage past its slot or under 10m, push to +1 hour
+      let targetSec = item.scheduledPublishTime;
+      if (targetSec < minMetaSec) {
+        if (!item.adjustedFrom) item.adjustedFrom = targetSec;
+        targetSec = nowSec + 60 * 60;
+        item.scheduledPublishTime = targetSec;
+      }
+
+      if (targetSec > maxMetaSec) {
+        const oldKey = item.objectKey;
+        item.status = 'error';
+        item.error = 'Scheduled time exceeds Facebook’s 29-day API scheduling limit.';
+        item.completedAt = Date.now();
+        item.lastAttemptAt = Date.now();
+        await cleanupReelMediaIfUnreferenced(s3, config.bucketName, job.ownerUid, job, oldKey);
+        if (!finalizeReelJobIfDone(job, Date.now())) {
+          job.status = 'queued';
+          job.processingUntil = 0;
+          job.nextAttemptAt = Date.now() + 10_000;
+          job.updatedAt = Date.now();
+        }
+        await writeR2Json(s3, config.bucketName, jobKey, job);
+        return { job, processed: 1, rateLimited: false };
+      }
+
+      if (!isSafeR2ObjectKey(job.ownerUid, item.objectKey, 'reel-queue-media')) {
+        item.status = 'error';
+        item.error = 'Queued video reference is no longer valid in storage.';
+        item.objectKey = '';
+        item.completedAt = Date.now();
+        item.lastAttemptAt = Date.now();
+        if (!finalizeReelJobIfDone(job, Date.now())) {
+          job.status = 'queued';
+          job.processingUntil = 0;
+          job.nextAttemptAt = Date.now() + 10_000;
+          job.updatedAt = Date.now();
+        }
+        await writeR2Json(s3, config.bucketName, jobKey, job);
+        return { job, processed: 1, rateLimited: false };
+      }
+
+      let fileUrl: string;
+      if (config.publicBaseUrl) {
+        fileUrl = `${config.publicBaseUrl}/${encodeObjectKeyPath(item.objectKey)}`;
+      } else {
+        try {
+          fileUrl = await getSignedUrl(
+            s3,
+            new GetObjectCommand({
+              Bucket: config.bucketName,
+              Key: item.objectKey,
+            }),
+            { expiresIn: R2_PRESIGN_GET_EXPIRES_SEC }
+          );
+        } catch {
+          item.attempts += 1;
+          item.lastAttemptAt = Date.now();
+          const waitMs = getReelRetryWaitMs(item.attempts);
+          job.status = 'rate_limited';
+          job.nextAttemptAt = Date.now() + waitMs;
+          job.rateLimitMessage = 'Temporary storage error while reading queued video. Retrying automatically.';
+          job.processingUntil = 0;
+          job.updatedAt = Date.now();
+          await writeR2Json(s3, config.bucketName, jobKey, job);
+          return { job, processed: 1, rateLimited: true };
+        }
+      }
+
+      item.attempts += 1;
+      item.lastAttemptAt = Date.now();
+
+      const handleRetryOrFail = async (
+        errorMsg: string,
+        code: number | undefined,
+        httpStatus: number,
+        retriableHint = false
+      ): Promise<{ job: ReelQueueJobRecord; processed: number; rateLimited: boolean }> => {
+        if (isMetaTokenIssueCode(code)) {
+          job.status = 'needs_token';
+          job.rateLimitMessage = `${item.pageName}: ${errorMsg}`;
+          job.processingUntil = 0;
+          job.updatedAt = Date.now();
+          await writeR2Json(s3, config.bucketName, jobKey, job);
+          return { job, processed: 1, rateLimited: false };
+        }
+
+        const retryable = isReelRetryableFailure(httpStatus, code, errorMsg, retriableHint);
+        if (retryable && item.attempts < REEL_JOB_MAX_ATTEMPTS) {
+          const waitMs = getReelRetryWaitMs(item.attempts);
+          job.status = 'rate_limited';
+          job.nextAttemptAt = Date.now() + waitMs;
+          job.rateLimitMessage = `Slow retry paused for ${item.fileName} (${errorMsg}). Video stays safely stored in R2.`;
+          job.processingUntil = 0;
+          job.updatedAt = Date.now();
+          item.error = `Waiting to retry (${item.attempts}/${REEL_JOB_MAX_ATTEMPTS}): ${errorMsg}`.slice(0, 260);
+          await writeR2Json(s3, config.bucketName, jobKey, job);
+          return { job, processed: 1, rateLimited: true };
+        }
+
+        // Permanent error or exhausted 24 multi-day retries
+        const oldKey = item.objectKey;
+        item.status = 'error';
+        item.error = errorMsg.slice(0, 260);
+        item.completedAt = Date.now();
+        await cleanupReelMediaIfUnreferenced(s3, config.bucketName, job.ownerUid, job, oldKey);
+        if (!finalizeReelJobIfDone(job, Date.now())) {
+          job.status = 'queued';
+          job.processingUntil = 0;
+          job.nextAttemptAt = Date.now() + randomBetweenMs(60_000, 120_000);
+          job.updatedAt = Date.now();
+        }
+        await writeR2Json(s3, config.bucketName, jobKey, job);
+        return { job, processed: 1, rateLimited: false };
+      };
+
+      // Step 1: Initialize Reel upload session
+      const startRes = await postGraphForm<{
+        video_id?: string;
+        upload_url?: string;
+      }>(`/${encodeURIComponent(item.pageId)}/video_reels`, pageAccessToken, {
+        upload_phase: 'start',
+      });
+
+      if (!startRes.ok || !startRes.data.video_id || !startRes.data.upload_url) {
+        const msg = startRes.ok
+          ? 'Facebook did not return a Reel upload session. Check pages_manage_posts permission.'
+          : startRes.message;
+        return handleRetryOrFail(
+          msg,
+          startRes.ok ? undefined : startRes.code,
+          startRes.ok ? 400 : startRes.status
+        );
+      }
+
+      const safeUploadUrl = isAllowedRuploadUrl(startRes.data.upload_url);
+      if (!safeUploadUrl) {
+        return handleRetryOrFail(
+          'Received an unexpected upload destination from Facebook.',
+          undefined,
+          502,
+          true
+        );
+      }
+
+      const videoId = String(startRes.data.video_id).slice(0, 120);
+
+      // Step 2: Tell Meta to pull the video directly from Cloudflare R2 via file_url
+      try {
+        const ingestRes = await fetch(safeUploadUrl, {
+          method: 'POST',
+          headers: {
+            Authorization: `OAuth ${pageAccessToken}`,
+            file_url: fileUrl,
+          },
+          signal: AbortSignal.timeout(REEL_UPLOAD_TIMEOUT_MS),
+        });
+
+        let ingestPayload: unknown = null;
+        try {
+          ingestPayload = await ingestRes.json();
+        } catch {
+          ingestPayload = null;
+        }
+
+        if (!ingestRes.ok) {
+          const errPayload = ingestPayload as (GraphErrorPayload & {
+            debug_info?: { message?: string; retriable?: boolean };
+          }) | null;
+          const debugMsg =
+            typeof errPayload?.debug_info?.message === 'string'
+              ? errPayload.debug_info.message.slice(0, 220)
+              : null;
+          const msg = debugMsg || formatMetaErrorMessage(errPayload, ingestRes.status);
+          return handleRetryOrFail(
+            msg,
+            errPayload?.error?.code,
+            ingestRes.status,
+            Boolean(errPayload?.debug_info?.retriable)
+          );
+        }
+      } catch (err) {
+        const isTimeout = err instanceof Error && err.name === 'TimeoutError';
+        const msg = isTimeout
+          ? 'Timed out while Facebook pulled the video from Cloudflare R2.'
+          : 'Network error while sending the video URL to Facebook.';
+        return handleRetryOrFail(msg, undefined, 504, true);
+      }
+
+      // Step 3: Finish & schedule Reel on Facebook
+      const finishRes = await postGraphForm<{
+        success?: boolean;
+        post_id?: string;
+        message?: string;
+      }>(`/${encodeURIComponent(item.pageId)}/video_reels`, pageAccessToken, {
+        upload_phase: 'finish',
+        video_id: videoId,
+        video_state: 'SCHEDULED',
+        scheduled_publish_time: String(targetSec),
+        ...(item.caption ? { description: item.caption } : {}),
+      });
+
+      if (!finishRes.ok) {
+        return handleRetryOrFail(
+          finishRes.message,
+          finishRes.code,
+          finishRes.status
+        );
+      }
+
+      let permalinkUrl: string | undefined;
+      try {
+        const infoRes = await fetchGraphJson<{ permalink_url?: string }>(
+          `/${encodeURIComponent(videoId)}?fields=permalink_url`,
+          pageAccessToken
+        );
+        if (infoRes.ok) {
+          permalinkUrl = extractSafePermalink(infoRes.data.permalink_url);
+        }
+      } catch {
+        permalinkUrl = undefined;
+      }
+
+      const oldKey = item.objectKey;
+      item.status = 'scheduled';
+      item.videoId = videoId;
+      item.permalinkUrl = permalinkUrl ?? null;
+      item.error = undefined;
+      item.completedAt = Date.now();
+      job.lastPageId = item.pageId;
+
+      // Only delete video from R2 once zero other pending items reference it
+      await cleanupReelMediaIfUnreferenced(s3, config.bucketName, job.ownerUid, job, oldKey);
+
+      if (!finalizeReelJobIfDone(job, Date.now())) {
+        const nextPending = job.items.find((it) => it.status === 'pending');
+        const samePageNext = nextPending && nextPending.pageId === item.pageId;
+        const cooldownMs = samePageNext
+          ? randomBetweenMs(REEL_COOLDOWN_SAME_PAGE_MIN_MS, REEL_COOLDOWN_SAME_PAGE_MAX_MS)
+          : randomBetweenMs(REEL_COOLDOWN_DIFF_PAGE_MIN_MS, REEL_COOLDOWN_DIFF_PAGE_MAX_MS);
+        job.status = 'queued';
+        job.processingUntil = 0;
+        job.nextAttemptAt = Date.now() + cooldownMs;
+        job.updatedAt = Date.now();
+        job.rateLimitMessage = undefined;
+      }
+
+      await writeR2Json(s3, config.bucketName, jobKey, job);
+      return { job, processed: 1, rateLimited: false };
+    } finally {
+      activeReelJobKeys.delete(jobKey);
+    }
+  }
+
+  // Enqueue uploaded Reels into persistent R2 storage for slow, reliable scheduling
+  app.post(
+    '/api/meta/reels/enqueue',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { config, missing } = getR2Status();
+      if (!config) {
+        res.status(503).json({
+          r2NotConfigured: true,
+          missing,
+          error: `Cloudflare R2 is not configured yet. Missing: ${missing.join(', ')}.`,
+        });
+        return;
+      }
+
+      const uid = req.uid as string;
+      const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+      if (rawItems.length === 0 || rawItems.length > MAX_REEL_JOB_ITEMS) {
+        res.status(400).json({
+          error: `Batch must contain between 1 and ${MAX_REEL_JOB_ITEMS} scheduled Reel targets.`,
+        });
+        return;
+      }
+
+      const accountsInput = Array.isArray(req.body?.accounts) ? req.body.accounts : [];
+      const sealedByFbUserId = new Map<string, string>();
+      for (const acc of accountsInput.slice(0, 100)) {
+        if (!acc || typeof acc !== 'object') continue;
+        const fbUserId = isValidMetaId((acc as { fbUserId?: unknown }).fbUserId);
+        const sealedToken = (acc as { sealedToken?: unknown }).sealedToken;
+        if (fbUserId && typeof sealedToken === 'string' && sealedToken.startsWith('v1:')) {
+          sealedByFbUserId.set(fbUserId, sealedToken);
+        }
+      }
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const minSec = nowSec + 10 * 60;
+      const oneHourFromNowSec = nowSec + 60 * 60;
+      const maxSec = nowSec + 29 * 24 * 60 * 60;
+
+      interface DraftReelItem {
+        sourceKey: string;
+        fileName: string;
+        pageId: string;
+        pageDocId: string;
+        pageName: string;
+        accountId: string;
+        fbUserId: string;
+        caption: string;
+        scheduledPublishTime: number;
+        adjustedFrom?: number;
+      }
+
+      const draftItems: DraftReelItem[] = [];
+      let autoMovedOffset = 0;
+
+      for (let i = 0; i < rawItems.length; i++) {
+        const entry = rawItems[i] as Record<string, unknown>;
+        const sourceKey = isSafeR2ObjectKey(uid, entry?.objectKey, 'reels');
+        if (!sourceKey) {
+          res.status(400).json({ error: `Reel #${i + 1} has an invalid uploaded video reference.` });
+          return;
+        }
+        const pageId = isValidMetaPageId(entry?.pageId);
+        if (!pageId) {
+          res.status(400).json({ error: `Reel #${i + 1} is missing a valid Facebook Page ID.` });
+          return;
+        }
+        const fbUserId = isValidMetaId(entry?.fbUserId);
+        if (!fbUserId) {
+          res.status(400).json({ error: `Reel #${i + 1} is missing a linked Facebook account.` });
+          return;
+        }
+        const rawScheduled = Number(entry?.scheduledPublishTime);
+        if (!Number.isInteger(rawScheduled) || rawScheduled <= 0) {
+          res.status(400).json({ error: `Reel #${i + 1} has an invalid scheduled timestamp.` });
+          return;
+        }
+
+        let scheduledPublishTime = rawScheduled;
+        let adjustedFrom: number | undefined;
+        if (scheduledPublishTime < minSec) {
+          adjustedFrom = scheduledPublishTime;
+          scheduledPublishTime = oneHourFromNowSec + autoMovedOffset * 60;
+          autoMovedOffset += 5;
+        }
+        if (scheduledPublishTime > maxSec) {
+          res.status(400).json({
+            error: `Reel #${i + 1} scheduled time exceeds Facebook’s 29-day API scheduling limit.`,
+          });
+          return;
+        }
+
+        const fileName =
+          typeof entry?.fileName === 'string' && entry.fileName.trim()
+            ? entry.fileName.trim().slice(0, 120)
+            : `reel-${i + 1}.mp4`;
+        const caption =
+          typeof entry?.caption === 'string' ? entry.caption.trim().slice(0, 2200) : '';
+        const pageDocId =
+          typeof entry?.pageDocId === 'string' && entry.pageDocId.trim()
+            ? entry.pageDocId.trim().slice(0, 120)
+            : pageId;
+        const pageName =
+          typeof entry?.pageName === 'string' && entry.pageName.trim()
+            ? entry.pageName.trim().slice(0, 120)
+            : 'Facebook Page';
+        const accountId =
+          typeof entry?.accountId === 'string' && entry.accountId.trim()
+            ? entry.accountId.trim().slice(0, 120)
+            : '';
+
+        draftItems.push({
+          sourceKey,
+          fileName,
+          pageId,
+          pageDocId,
+          pageName,
+          accountId,
+          fbUserId,
+          caption,
+          scheduledPublishTime,
+          ...(adjustedFrom !== undefined ? { adjustedFrom } : {}),
+        });
+      }
+
+      // Resolve & seal Page Access Token for each unique Page up front
+      sweepExpiredAccountTokens();
+      const jobId = `rjob_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
+      const sealedPageTokens: Record<string, string> = {};
+      const resolvedPageNames = new Map<string, string>();
+      const uniquePageTargets = new Map<string, { fbUserId: string; pageName: string }>();
+      for (const it of draftItems) {
+        if (!uniquePageTargets.has(it.pageId)) {
+          uniquePageTargets.set(it.pageId, { fbUserId: it.fbUserId, pageName: it.pageName });
+        }
+      }
+
+      for (const [pageId, meta] of uniquePageTargets.entries()) {
+        let userToken = accountTokenVault.get(`${uid}:${meta.fbUserId}`)?.accessToken ?? null;
+        if (!userToken) {
+          const sealed = sealedByFbUserId.get(meta.fbUserId);
+          if (sealed) {
+            userToken = unsealMetaToken(uid, meta.fbUserId, sealed);
+            if (userToken) cacheAccountToken(uid, meta.fbUserId, userToken);
+          }
+        }
+        if (!userToken) {
+          res.status(401).json({
+            tokenIssue: true,
+            error: `No active stored token found for ${meta.pageName}. Reconnect in Accounts and try again.`,
+          });
+          return;
+        }
+
+        const directPageRes = await fetchGraphJson<{
+          id?: string;
+          name?: string;
+          access_token?: string;
+        }>(`/${encodeURIComponent(pageId)}?fields=id,name,access_token`, userToken);
+
+        if (directPageRes.ok && directPageRes.data.access_token) {
+          sealedPageTokens[pageId] = sealWithAad(
+            `reel-job:${uid}:${jobId}:${pageId}`,
+            directPageRes.data.access_token
+          );
+          if (directPageRes.data.name) {
+            resolvedPageNames.set(pageId, String(directPageRes.data.name).slice(0, 120));
+          }
+        } else {
+          const mePageRes = await fetchGraphJson<{ id?: string; name?: string }>(
+            '/me?fields=id,name',
+            userToken
+          );
+          if (mePageRes.ok && String(mePageRes.data.id ?? '') === pageId) {
+            sealedPageTokens[pageId] = sealWithAad(
+              `reel-job:${uid}:${jobId}:${pageId}`,
+              userToken
+            );
+            if (mePageRes.data.name) {
+              resolvedPageNames.set(pageId, String(mePageRes.data.name).slice(0, 120));
+            }
+          } else {
+            const isTokenErr = !directPageRes.ok && isMetaTokenIssueCode(directPageRes.code);
+            if (isTokenErr) accountTokenVault.delete(`${uid}:${meta.fbUserId}`);
+            res.status(isTokenErr ? 401 : 400).json({
+              tokenIssue: isTokenErr || directPageRes.ok,
+              error: directPageRes.ok
+                ? `Could not retrieve a Page token for ${meta.pageName}. Ensure pages_manage_posts permission is granted.`
+                : directPageRes.message,
+            });
+            return;
+          }
+        }
+      }
+
+      // Server-side copy unique videos from reels/ -> reel-queue-media/ so 1-day reels/ lifecycle rules never delete queued Reels
+      const s3 = getR2Client(config);
+      const copiedKeyMap = new Map<string, string>();
+      const uniqueSourceKeys = Array.from(new Set(draftItems.map((d) => d.sourceKey)));
+
+      for (const sourceKey of uniqueSourceKeys) {
+        const extMatch = sourceKey.toLowerCase().match(/\.([a-z0-9]{2,5})$/);
+        const ext = extMatch && ['mp4', 'mov', 'm4v', 'webm'].includes(extMatch[1]) ? extMatch[1] : 'mp4';
+        const destKey = `${REEL_QUEUE_MEDIA_PREFIX}${uid}/${jobId}_${crypto.randomBytes(6).toString('hex')}.${ext}`;
+        try {
+          await s3.send(
+            new CopyObjectCommand({
+              Bucket: config.bucketName,
+              CopySource: `${config.bucketName}/${encodeObjectKeyPath(sourceKey)}`,
+              Key: destKey,
+            })
+          );
+          copiedKeyMap.set(sourceKey, destKey);
+        } catch {
+          // Clean up any copies made before failing
+          for (const created of copiedKeyMap.values()) {
+            await deleteR2ObjectSafe(s3, config.bucketName, created);
+          }
+          res.status(500).json({
+            error: 'Could not move uploaded video into persistent queue storage. Please retry.',
+          });
+          return;
+        }
+      }
+
+      const rawQueueItems: ReelQueueItemRecord[] = draftItems.map((d, idx) => ({
+        id: `ritem_${idx + 1}_${crypto.randomBytes(4).toString('hex')}`,
+        fileName: d.fileName,
+        objectKey: copiedKeyMap.get(d.sourceKey) as string,
+        pageId: d.pageId,
+        pageDocId: d.pageDocId,
+        pageName: resolvedPageNames.get(d.pageId) ?? d.pageName,
+        accountId: d.accountId,
+        fbUserId: d.fbUserId,
+        caption: d.caption,
+        scheduledPublishTime: d.scheduledPublishTime,
+        ...(d.adjustedFrom !== undefined ? { adjustedFrom: d.adjustedFrom } : {}),
+        status: 'pending',
+        attempts: 0,
+      }));
+
+      const items = interleaveReelItemsByPage(rawQueueItems);
+      const now = Date.now();
+      const job: ReelQueueJobRecord = {
+        jobId,
+        ownerUid: uid,
+        sealedPageTokens,
+        status: 'queued',
+        createdAt: now,
+        updatedAt: now,
+        nextAttemptAt: 0,
+        processingUntil: 0,
+        items,
+      };
+
+      const jobKey = reelJobR2Key(uid, jobId);
+      try {
+        await writeR2Json(s3, config.bucketName, jobKey, job);
+      } catch {
+        for (const created of copiedKeyMap.values()) {
+          await deleteR2ObjectSafe(s3, config.bucketName, created);
+        }
+        res.status(500).json({ error: 'Could not save Reel schedule queue to Cloudflare R2.' });
+        return;
+      }
+
+      // Remove original temporary reels/ copies now that persistent reel-queue-media/ copies are safely saved
+      for (const sourceKey of uniqueSourceKeys) {
+        await deleteR2ObjectSafe(s3, config.bucketName, sourceKey);
+      }
+
+      // Kick off only the FIRST Reel gently in the background (subsequent Reels wait 3-15 min)
+      void processReelJobByKey(s3, config, jobKey).catch(() => {
+        // Recorded safely in job manifest
+      });
+
+      res.status(202).json({
+        ok: true,
+        persistentKeyConfigured: HAS_PERSISTENT_ENCRYPTION_KEY,
+        cronConfigured: Boolean(process.env.CRON_SECRET?.trim()),
+        job: toPublicReelJob(job),
+      });
+    }
+  );
+
+  // List caller's own persistent Reel queue jobs (strictly scoped by UID)
+  app.get(
+    '/api/meta/reels/jobs',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { config } = getR2Status();
+      if (!config) {
+        res.json({ jobs: [], r2NotConfigured: true });
+        return;
+      }
+
+      const uid = req.uid as string;
+      const s3 = getR2Client(config);
+      const prefix = `${REEL_JOB_PREFIX}${uid}/`;
+      try {
+        const listed = await s3.send(
+          new ListObjectsV2Command({
+            Bucket: config.bucketName,
+            Prefix: prefix,
+            MaxKeys: 50,
+          })
+        );
+        const keys = (listed.Contents || [])
+          .map((obj) => obj.Key)
+          .filter((k): k is string => Boolean(k && k.endsWith('.json')));
+
+        const now = Date.now();
+        const jobs: ReturnType<typeof toPublicReelJob>[] = [];
+        for (const key of keys) {
+          const job = await readR2Json<ReelQueueJobRecord>(s3, config.bucketName, key);
+          if (!job || job.ownerUid !== uid) continue;
+          if (
+            (job.status === 'completed' || job.status === 'completed_with_errors') &&
+            job.completedAt &&
+            now - job.completedAt > REEL_JOB_TTL_MS
+          ) {
+            await deleteR2ObjectSafe(s3, config.bucketName, key);
+            continue;
+          }
+          jobs.push(toPublicReelJob(job));
+        }
+
+        jobs.sort((a, b) => b.createdAt - a.createdAt);
+        res.json({
+          jobs,
+          cronConfigured: Boolean(process.env.CRON_SECRET?.trim()),
+          persistentKeyConfigured: HAS_PERSISTENT_ENCRYPTION_KEY,
+        });
+      } catch {
+        res.status(500).json({ error: 'Could not load background Reel queue jobs.' });
+      }
+    }
+  );
+
+  // Trigger 1 gentle step for a user-owned Reel queue job (supports refreshing tokens on Resume)
+  app.post(
+    '/api/meta/reels/jobs/:jobId/tick',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { config } = getR2Status();
+      if (!config) {
+        res.status(503).json({ error: 'Cloudflare R2 is not configured.' });
+        return;
+      }
+
+      const uid = req.uid as string;
+      const jobId = isValidPhotoJobId(req.params.jobId);
+      if (!jobId) {
+        res.status(400).json({ error: 'Invalid job ID.' });
+        return;
+      }
+
+      const s3 = getR2Client(config);
+      const key = reelJobR2Key(uid, jobId);
+
+      // Optional token refresh when resuming a needs_token job
+      if (Array.isArray(req.body?.accounts) && req.body.accounts.length > 0) {
+        const existing = await readR2Json<ReelQueueJobRecord>(s3, config.bucketName, key);
+        if (!existing || existing.ownerUid !== uid) {
+          res.status(404).json({ error: 'Queue job not found.' });
+          return;
+        }
+        const sealedByFbUserId = new Map<string, string>();
+        for (const acc of req.body.accounts.slice(0, 100)) {
+          if (!acc || typeof acc !== 'object') continue;
+          const fbUserId = isValidMetaId((acc as { fbUserId?: unknown }).fbUserId);
+          const sealedToken = (acc as { sealedToken?: unknown }).sealedToken;
+          if (fbUserId && typeof sealedToken === 'string' && sealedToken.startsWith('v1:')) {
+            sealedByFbUserId.set(fbUserId, sealedToken);
+          }
+        }
+        const pendingPages = new Map<string, string>();
+        for (const it of existing.items) {
+          if (it.status === 'pending' && !pendingPages.has(it.pageId)) {
+            pendingPages.set(it.pageId, it.fbUserId);
+          }
+        }
+        let refreshedAny = false;
+        for (const [pageId, fbUserId] of pendingPages.entries()) {
+          let userToken = accountTokenVault.get(`${uid}:${fbUserId}`)?.accessToken ?? null;
+          if (!userToken) {
+            const sealed = sealedByFbUserId.get(fbUserId);
+            if (sealed) userToken = unsealMetaToken(uid, fbUserId, sealed);
+          }
+          if (!userToken) continue;
+          const directPageRes = await fetchGraphJson<{ access_token?: string }>(
+            `/${encodeURIComponent(pageId)}?fields=access_token`,
+            userToken
+          );
+          if (directPageRes.ok && directPageRes.data.access_token) {
+            existing.sealedPageTokens = existing.sealedPageTokens || {};
+            existing.sealedPageTokens[pageId] = sealWithAad(
+              `reel-job:${uid}:${existing.jobId}:${pageId}`,
+              directPageRes.data.access_token
+            );
+            refreshedAny = true;
+          }
+        }
+        if (refreshedAny) {
+          existing.status = 'queued';
+          existing.nextAttemptAt = 0;
+          existing.rateLimitMessage = undefined;
+          existing.updatedAt = Date.now();
+          await writeR2Json(s3, config.bucketName, key, existing);
+        }
+      }
+
+      const result = await processReelJobByKey(s3, config, key);
+      if (!result.job) {
+        res.status(404).json({ error: 'Queue job not found.' });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        processed: result.processed,
+        rateLimited: result.rateLimited,
+        job: toPublicReelJob(result.job),
+      });
+    }
+  );
+
+  // Cancel & delete a user-owned Reel queue job (immediately cleans up all pending videos in R2)
+  app.delete(
+    '/api/meta/reels/jobs/:jobId',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { config } = getR2Status();
+      if (!config) {
+        res.status(503).json({ error: 'Cloudflare R2 is not configured.' });
+        return;
+      }
+
+      const uid = req.uid as string;
+      const jobId = isValidPhotoJobId(req.params.jobId);
+      if (!jobId) {
+        res.status(400).json({ error: 'Invalid job ID.' });
+        return;
+      }
+
+      const s3 = getR2Client(config);
+      const key = reelJobR2Key(uid, jobId);
+      const job = await readR2Json<ReelQueueJobRecord>(s3, config.bucketName, key);
+      if (!job || job.ownerUid !== uid) {
+        res.status(404).json({ error: 'Queue job not found.' });
+        return;
+      }
+
+      const uniqueMediaKeys = new Set(
+        job.items
+          .map((it) => it.objectKey)
+          .filter((k) => Boolean(k && isSafeR2ObjectKey(uid, k, 'reel-queue-media')))
+      );
+      for (const mediaKey of uniqueMediaKeys) {
+        await deleteR2ObjectSafe(s3, config.bucketName, mediaKey);
+      }
+      await deleteR2ObjectSafe(s3, config.bucketName, key);
+
+      res.json({ ok: true });
+    }
+  );
+
   // Background worker function callable by both /api/cron/photo-queue and server.ts interval
   const runGlobalPhotoQueueSweep = async (maxJobs = 5, maxItemsPerJob = 3) => {
     const { config } = getR2Status();
@@ -3600,18 +4610,43 @@ export function createMetaApiApp(): express.Express {
     return { jobsChecked: keys.length, itemsProcessed };
   };
 
-  // Expose sweep on app locals so server.ts can schedule background polling without duplicating R2 setup
-  (app as unknown as { locals: Record<string, unknown> }).locals.runPhotoQueueSweep =
-    runGlobalPhotoQueueSweep;
+  // Slow background worker for Reels (at most 1 Reel per job per sweep, respecting cooldowns & multi-day backoff)
+  const runGlobalReelQueueSweep = async (maxJobs = 5) => {
+    const { config } = getR2Status();
+    if (!config) return { jobsChecked: 0, itemsProcessed: 0 };
+    const s3 = getR2Client(config);
+    const listed = await s3.send(
+      new ListObjectsV2Command({
+        Bucket: config.bucketName,
+        Prefix: REEL_JOB_PREFIX,
+        MaxKeys: 100,
+      })
+    );
+    const keys = (listed.Contents || [])
+      .map((obj) => obj.Key)
+      .filter((k): k is string => Boolean(k && k.endsWith('.json')))
+      .slice(0, maxJobs);
 
-  // Protected cron endpoint for Vercel Cron or external cron schedulers (requires CRON_SECRET)
-  app.get('/api/cron/photo-queue', async (req: Request, res: Response) => {
+    let itemsProcessed = 0;
+    for (const key of keys) {
+      const outcome = await processReelJobByKey(s3, config, key);
+      itemsProcessed += outcome.processed;
+    }
+    return { jobsChecked: keys.length, itemsProcessed };
+  };
+
+  // Expose sweeps on app locals so server.ts can schedule background polling without duplicating R2 setup
+  const appLocals = (app as unknown as { locals: Record<string, unknown> }).locals;
+  appLocals.runPhotoQueueSweep = runGlobalPhotoQueueSweep;
+  appLocals.runReelQueueSweep = runGlobalReelQueueSweep;
+
+  function verifyCronSecret(req: Request, res: Response): boolean {
     const expectedSecret = process.env.CRON_SECRET?.trim() || '';
     if (!expectedSecret) {
       res.status(503).json({
         error: 'CRON_SECRET is not configured on this server.',
       });
-      return;
+      return false;
     }
 
     const authHeader = req.headers.authorization || '';
@@ -3620,14 +4655,30 @@ export function createMetaApiApp(): express.Express {
     const b = Buffer.from(expectedSecret, 'utf8');
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
       res.status(401).json({ error: 'Unauthorized cron request.' });
-      return;
+      return false;
     }
+    return true;
+  }
 
+  // Protected cron endpoint for Vercel Cron or external cron schedulers (requires CRON_SECRET)
+  app.get('/api/cron/photo-queue', async (req: Request, res: Response) => {
+    if (!verifyCronSecret(req, res)) return;
     try {
       const result = await runGlobalPhotoQueueSweep(10, 4);
       res.json({ ok: true, ...result });
     } catch {
       res.status(500).json({ error: 'Failed to process background photo queue.' });
+    }
+  });
+
+  // Protected cron endpoint for slow multi-day Reel queue (requires CRON_SECRET)
+  app.get('/api/cron/reel-queue', async (req: Request, res: Response) => {
+    if (!verifyCronSecret(req, res)) return;
+    try {
+      const result = await runGlobalReelQueueSweep(6);
+      res.json({ ok: true, ...result });
+    } catch {
+      res.status(500).json({ error: 'Failed to process background Reel queue.' });
     }
   });
 
