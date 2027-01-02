@@ -635,7 +635,7 @@ export function ImagePostSection({
       setServerJobs(res.jobs);
       setCronConfigured(res.cronConfigured);
       setPersistentKeyConfigured(res.persistentKeyConfigured);
-      setJobsError('');
+      if (!silent) setJobsError('');
     } catch (err) {
       if (!silent) {
         setJobsError(err instanceof Error ? err.message : 'Could not load background jobs.');
@@ -654,7 +654,9 @@ export function ImagePostSection({
   const hasActiveServerJobs = useMemo(
     () =>
       serverJobs.some(
-        (j) => j.status === 'queued' || j.status === 'processing' || j.status === 'rate_limited'
+        (j) =>
+          j.pendingCount > 0 &&
+          (j.status === 'queued' || j.status === 'processing' || j.status === 'rate_limited')
       ),
     [serverJobs]
   );
@@ -670,8 +672,13 @@ export function ImagePostSection({
     return false;
   };
 
+  const pendingPhotoTickJobIdRef = useRef<string | null>(null);
+
   const runPhotoTick = (jobId: string, options?: { force?: boolean; showBusy?: boolean }) => {
-    if (photoTickInFlightRef.current && !options?.force) return;
+    if (photoTickInFlightRef.current && !options?.force) {
+      if (options?.showBusy) pendingPhotoTickJobIdRef.current = jobId;
+      return;
+    }
     photoTickInFlightRef.current = true;
     if (options?.showBusy) setBusyJobId(jobId);
 
@@ -697,6 +704,11 @@ export function ImagePostSection({
       .finally(() => {
         photoTickInFlightRef.current = false;
         if (options?.showBusy) setBusyJobId(null);
+        const queuedNext = pendingPhotoTickJobIdRef.current;
+        if (queuedNext) {
+          pendingPhotoTickJobIdRef.current = null;
+          window.setTimeout(() => runPhotoTick(queuedNext, { showBusy: true }), 150);
+        }
       });
   };
 
@@ -1154,8 +1166,10 @@ export function ImagePostSection({
       onNotify?.(
         `Queued ${enqueueItems.length} image(s) in R2 storage for ${selectedPage.name}. Starting schedule now...`
       );
-      // Immediately start processing inside an awaited request (essential on Vercel Serverless)
-      runPhotoTick(res.job.jobId, { showBusy: true });
+      // Only trigger an immediate follow-up tick if items are still ready (serverless enqueue already processes item #1 inline)
+      if (res.job.pendingCount > 0 && res.job.status === 'queued' && res.job.nextAttemptAt <= Date.now()) {
+        runPhotoTick(res.job.jobId, { showBusy: true });
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Could not queue batch on server.';
       setRunError(msg);
@@ -1793,8 +1807,8 @@ export function ImagePostSection({
         </div>
 
         {!persistentKeyConfigured && (
-          <div className="mx-4 mt-3 rounded-lg border border-[#F59E0B]/35 bg-[#FFFBEB] px-3.5 py-2 text-xs text-[#92400E]">
-            Tip: Set <code className="font-mono">TOKEN_ENCRYPTION_KEY</code> in your server environment so queued jobs stay decryptable across restarts and serverless cold starts.
+          <div className="mx-4 mt-3 rounded-lg border border-[#D97706]/45 bg-[#FFFBEB] px-3.5 py-2.5 text-xs text-[#92400E]">
+            <strong>Action required on Vercel:</strong> Set <code className="font-mono font-semibold">TOKEN_ENCRYPTION_KEY</code> in your server environment variables and redeploy. Without it, serverless instances cannot decrypt queued Page tokens and jobs will stall in queue.
           </div>
         )}
 

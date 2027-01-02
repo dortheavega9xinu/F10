@@ -489,6 +489,7 @@ export function PostSection({
   const [expandedReelJobId, setExpandedReelJobId] = useState<string | null>(null);
   const [busyReelJobId, setBusyReelJobId] = useState<string | null>(null);
   const reelTickInFlightRef = useRef(false);
+  const pendingReelTickJobIdRef = useRef<string | null>(null);
   const reelServerJobsRef = useRef<ReelQueueJob[]>([]);
   useEffect(() => {
     reelServerJobsRef.current = reelServerJobs;
@@ -632,7 +633,7 @@ export function PostSection({
       setReelServerJobs(res.jobs);
       setReelCronConfigured(res.cronConfigured);
       setReelPersistentKeyConfigured(res.persistentKeyConfigured);
-      setReelJobsError('');
+      if (!silent) setReelJobsError('');
       void syncReelJobsToHistory(res.jobs);
     } catch (err) {
       if (!mountedRef.current || silent) return;
@@ -687,13 +688,16 @@ export function PostSection({
   };
 
   const runReelTick = (jobId: string, options?: { force?: boolean; showBusy?: boolean }) => {
-    if (reelTickInFlightRef.current && !options?.force) return;
+    if (reelTickInFlightRef.current && !options?.force) {
+      if (options?.showBusy) pendingReelTickJobIdRef.current = jobId;
+      return;
+    }
     reelTickInFlightRef.current = true;
     if (options?.showBusy && mountedRef.current) setBusyReelJobId(jobId);
 
     const accountsForTick: Array<{ fbUserId: string; sealedToken: string }> = [];
     const targetJob = reelServerJobsRef.current.find((j) => j.jobId === jobId);
-    if (targetJob && options?.force) {
+    if (targetJob && (options?.force || targetJob.status === 'needs_token')) {
       const seen = new Set<string>();
       for (const it of targetJob.items) {
         if (it.status !== 'pending' || !it.fbUserId || seen.has(it.fbUserId)) continue;
@@ -730,6 +734,11 @@ export function PostSection({
       .finally(() => {
         reelTickInFlightRef.current = false;
         if (options?.showBusy && mountedRef.current) setBusyReelJobId(null);
+        const queuedNext = pendingReelTickJobIdRef.current;
+        if (queuedNext && mountedRef.current) {
+          pendingReelTickJobIdRef.current = null;
+          window.setTimeout(() => runReelTick(queuedNext, { showBusy: true }), 150);
+        }
       });
   };
 
@@ -2607,8 +2616,8 @@ export function PostSection({
           </div>
 
           {!reelPersistentKeyConfigured && (
-            <div className="mx-4 mt-3 rounded-lg border border-[#F59E0B]/35 bg-[#FFFBEB] px-3.5 py-2 text-xs text-[#92400E]">
-              Tip: Set <code className="font-mono">TOKEN_ENCRYPTION_KEY</code> in your server environment so queued Reels stay decryptable across restarts and serverless cold starts.
+            <div className="mx-4 mt-3 rounded-lg border border-[#D97706]/45 bg-[#FFFBEB] px-3.5 py-2.5 text-xs text-[#92400E]">
+              <strong>Action required on Vercel:</strong> Set <code className="font-mono font-semibold">TOKEN_ENCRYPTION_KEY</code> in your server environment variables and redeploy. Without it, serverless instances cannot decrypt queued Reel tokens and jobs will stall in queue.
             </div>
           )}
 

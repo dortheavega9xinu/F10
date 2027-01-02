@@ -20,7 +20,7 @@ const GRAPH_VERSION = 'v21.0';
 const GRAPH_BASE = `https://graph.facebook.com/${GRAPH_VERSION}`;
 const FETCH_TIMEOUT_MS = 10_000;
 const IS_SERVERLESS = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
-const REEL_UPLOAD_TIMEOUT_MS = IS_SERVERLESS ? 48_000 : 120_000;
+const REEL_UPLOAD_TIMEOUT_MS = IS_SERVERLESS ? 28_000 : 120_000;
 const MAX_REEL_BYTES = 500 * 1024 * 1024; // 500 MB legacy chunked limit
 const MAX_CHUNK_BYTES = 4 * 1024 * 1024 + 256 * 1024; // ~4.25 MB max per chunk request
 const MAX_R2_VIDEO_BYTES = 1024 * 1024 * 1024; // 1 GB direct Cloudflare R2 upload limit
@@ -28,14 +28,14 @@ const MAX_R2_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB per scheduled image
 const MAX_PHOTO_JOB_ITEMS = 100;
 const PHOTO_JOB_PREFIX = 'photo-jobs/';
 const PHOTO_JOB_TTL_MS = 14 * 24 * 60 * 60 * 1000; // Auto-clean finished manifests after 14 days
-const PHOTO_JOB_LEASE_MS = IS_SERVERLESS ? 55 * 1000 : 90 * 1000; // Lease to prevent concurrent double-processing
+const PHOTO_JOB_LEASE_MS = IS_SERVERLESS ? 40 * 1000 : 90 * 1000; // Lease to prevent concurrent double-processing
 const PHOTO_JOB_SPACING_MS = 1500; // Gentle spacing between Graph API calls
 const PHOTO_JOB_MAX_ATTEMPTS = 12;
 const REEL_JOB_PREFIX = 'reel-jobs/';
 const REEL_QUEUE_MEDIA_PREFIX = 'reel-queue-media/';
 const MAX_REEL_JOB_ITEMS = 100;
 const REEL_JOB_TTL_MS = 14 * 24 * 60 * 60 * 1000; // Auto-clean finished manifests after 14 days
-const REEL_JOB_LEASE_MS = IS_SERVERLESS ? 70 * 1000 : 3 * 60 * 1000; // Lease covers Meta rupload ingestion safely
+const REEL_JOB_LEASE_MS = IS_SERVERLESS ? 50 * 1000 : 3 * 60 * 1000; // Always shorter than Vercel 60s maxDuration
 const REEL_JOB_MAX_ATTEMPTS = 24; // Patiently waits across 1-2+ days of Meta rate limits
 const REEL_COOLDOWN_DIFF_PAGE_MIN_MS = 3 * 60 * 1000; // 3-5 min between different Pages
 const REEL_COOLDOWN_DIFF_PAGE_MAX_MS = 5 * 60 * 1000;
@@ -699,7 +699,7 @@ async function mapWithConcurrency<T, R>(
 export function createMetaApiApp(): express.Express {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '64kb' }));
+  app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true });
@@ -3442,8 +3442,16 @@ export function createMetaApiApp(): express.Express {
         return;
       }
 
-      // On long-lived Node servers we can kick off immediately; on Vercel serverless the client fires an awaited /tick right after 202 so the lambda isn't frozen mid-flight
-      if (!IS_SERVERLESS) {
+      // On long-lived Node servers kick off immediately in background; on Vercel serverless process the first photo right here on the warm lambda that just resolved the token
+      let responseJob: PhotoQueueJobRecord = job;
+      if (IS_SERVERLESS) {
+        try {
+          const initial = await processPhotoJobByKey(s3, config, key, 1);
+          if (initial.job) responseJob = initial.job;
+        } catch {
+          // Recorded inside the job JSON; client polling will retry automatically
+        }
+      } else {
         void processPhotoJobByKey(s3, config, key, 2).catch(() => {
           // Errors are recorded inside the job JSON
         });
@@ -3453,7 +3461,7 @@ export function createMetaApiApp(): express.Express {
         ok: true,
         persistentKeyConfigured: HAS_PERSISTENT_ENCRYPTION_KEY,
         cronConfigured: Boolean(process.env.CRON_SECRET?.trim()),
-        job: toPublicPhotoJob(job),
+        job: toPublicPhotoJob(responseJob),
       });
     }
   );
@@ -3486,18 +3494,28 @@ export function createMetaApiApp(): express.Express {
 
         const now = Date.now();
         const jobs: ReturnType<typeof toPublicPhotoJob>[] = [];
-        for (const key of keys) {
-          const job = await readR2Json<PhotoQueueJobRecord>(s3, config.bucketName, key);
-          if (!job || job.ownerUid !== uid) continue;
-          if (
-            (job.status === 'completed' || job.status === 'completed_with_errors') &&
-            job.completedAt &&
-            now - job.completedAt > PHOTO_JOB_TTL_MS
-          ) {
-            await deleteR2ObjectSafe(s3, config.bucketName, key);
-            continue;
+        for (let i = 0; i < keys.length; i += 6) {
+          const chunk = keys.slice(i, i + 6);
+          const loaded = await Promise.all(
+            chunk.map((key) =>
+              readR2Json<PhotoQueueJobRecord>(s3, config.bucketName, key).then((job) => ({
+                key,
+                job,
+              }))
+            )
+          );
+          for (const { key, job } of loaded) {
+            if (!job || job.ownerUid !== uid) continue;
+            if (
+              (job.status === 'completed' || job.status === 'completed_with_errors') &&
+              job.completedAt &&
+              now - job.completedAt > PHOTO_JOB_TTL_MS
+            ) {
+              await deleteR2ObjectSafe(s3, config.bucketName, key);
+              continue;
+            }
+            jobs.push(toPublicPhotoJob(job));
           }
-          jobs.push(toPublicPhotoJob(job));
         }
 
         jobs.sort((a, b) => b.createdAt - a.createdAt);
@@ -3544,19 +3562,30 @@ export function createMetaApiApp(): express.Express {
         let userToken = accountTokenVault.get(`${uid}:${fbUserId}`)?.accessToken ?? null;
         if (!userToken && req.body?.sealedToken) {
           userToken = unsealMetaToken(uid, fbUserId, req.body?.sealedToken);
+          if (userToken) cacheAccountToken(uid, fbUserId, userToken);
         }
         if (userToken) {
+          let refreshedPageToken: string | null = null;
           const directPageRes = await fetchGraphJson<{ access_token?: string }>(
-            `/${existing.pageId}?fields=access_token`,
+            `/${encodeURIComponent(existing.pageId)}?fields=access_token`,
             userToken
           );
           if (directPageRes.ok && directPageRes.data.access_token) {
+            refreshedPageToken = directPageRes.data.access_token;
+          } else {
+            const mePageRes = await fetchGraphJson<{ id?: string }>('/me?fields=id', userToken);
+            if (mePageRes.ok && String(mePageRes.data.id ?? '') === existing.pageId) {
+              refreshedPageToken = userToken;
+            }
+          }
+          if (refreshedPageToken) {
             existing.sealedPageToken = sealWithAad(
               `photo-job:${uid}:${existing.jobId}`,
-              directPageRes.data.access_token
+              refreshedPageToken
             );
             existing.status = 'queued';
             existing.nextAttemptAt = 0;
+            existing.processingUntil = 0;
             existing.rateLimitMessage = undefined;
             existing.updatedAt = Date.now();
             await writeR2Json(s3, config.bucketName, key, existing);
@@ -4481,18 +4510,28 @@ export function createMetaApiApp(): express.Express {
 
         const now = Date.now();
         const jobs: ReturnType<typeof toPublicReelJob>[] = [];
-        for (const key of keys) {
-          const job = await readR2Json<ReelQueueJobRecord>(s3, config.bucketName, key);
-          if (!job || job.ownerUid !== uid) continue;
-          if (
-            (job.status === 'completed' || job.status === 'completed_with_errors') &&
-            job.completedAt &&
-            now - job.completedAt > REEL_JOB_TTL_MS
-          ) {
-            await deleteR2ObjectSafe(s3, config.bucketName, key);
-            continue;
+        for (let i = 0; i < keys.length; i += 6) {
+          const chunk = keys.slice(i, i + 6);
+          const loaded = await Promise.all(
+            chunk.map((key) =>
+              readR2Json<ReelQueueJobRecord>(s3, config.bucketName, key).then((job) => ({
+                key,
+                job,
+              }))
+            )
+          );
+          for (const { key, job } of loaded) {
+            if (!job || job.ownerUid !== uid) continue;
+            if (
+              (job.status === 'completed' || job.status === 'completed_with_errors') &&
+              job.completedAt &&
+              now - job.completedAt > REEL_JOB_TTL_MS
+            ) {
+              await deleteR2ObjectSafe(s3, config.bucketName, key);
+              continue;
+            }
+            jobs.push(toPublicReelJob(job));
           }
-          jobs.push(toPublicReelJob(job));
         }
 
         jobs.sort((a, b) => b.createdAt - a.createdAt);
@@ -4555,18 +4594,30 @@ export function createMetaApiApp(): express.Express {
           let userToken = accountTokenVault.get(`${uid}:${fbUserId}`)?.accessToken ?? null;
           if (!userToken) {
             const sealed = sealedByFbUserId.get(fbUserId);
-            if (sealed) userToken = unsealMetaToken(uid, fbUserId, sealed);
+            if (sealed) {
+              userToken = unsealMetaToken(uid, fbUserId, sealed);
+              if (userToken) cacheAccountToken(uid, fbUserId, userToken);
+            }
           }
           if (!userToken) continue;
+          let refreshedPageToken: string | null = null;
           const directPageRes = await fetchGraphJson<{ access_token?: string }>(
             `/${encodeURIComponent(pageId)}?fields=access_token`,
             userToken
           );
           if (directPageRes.ok && directPageRes.data.access_token) {
+            refreshedPageToken = directPageRes.data.access_token;
+          } else {
+            const mePageRes = await fetchGraphJson<{ id?: string }>('/me?fields=id', userToken);
+            if (mePageRes.ok && String(mePageRes.data.id ?? '') === pageId) {
+              refreshedPageToken = userToken;
+            }
+          }
+          if (refreshedPageToken) {
             existing.sealedPageTokens = existing.sealedPageTokens || {};
             existing.sealedPageTokens[pageId] = sealWithAad(
               `reel-job:${uid}:${existing.jobId}:${pageId}`,
-              directPageRes.data.access_token
+              refreshedPageToken
             );
             refreshedAny = true;
           }
@@ -4574,6 +4625,7 @@ export function createMetaApiApp(): express.Express {
         if (refreshedAny) {
           existing.status = 'queued';
           existing.nextAttemptAt = 0;
+          existing.processingUntil = 0;
           existing.rateLimitMessage = undefined;
           existing.updatedAt = Date.now();
           await writeR2Json(s3, config.bucketName, key, existing);
