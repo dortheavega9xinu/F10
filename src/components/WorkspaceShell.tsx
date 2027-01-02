@@ -3,6 +3,7 @@ import { signOut, type User } from 'firebase/auth';
 import {
   BarChart3,
   Check,
+  ImagePlus,
   Layers,
   Link2,
   LogOut,
@@ -30,11 +31,12 @@ import {
   writeWorkspaceCache,
 } from '../workspaceCache';
 import { PostSection } from './workspace/PostSection';
+import { ImagePostSection } from './workspace/ImagePostSection';
 import { PagesSection } from './workspace/PagesSection';
 import { AccountsSection } from './workspace/AccountsSection';
 import { AnalyticsSection } from './workspace/AnalyticsSection';
 
-export type WorkspaceTab = 'post' | 'pages' | 'accounts' | 'analytics';
+export type WorkspaceTab = 'post' | 'images' | 'pages' | 'accounts' | 'analytics';
 
 interface WorkspaceShellProps {
   user: User;
@@ -46,6 +48,7 @@ interface WorkspaceShellProps {
 
 const NAV_ITEMS: { id: WorkspaceTab; label: string; icon: typeof Send }[] = [
   { id: 'post', label: 'Post', icon: Send },
+  { id: 'images', label: 'Image Post', icon: ImagePlus },
   { id: 'pages', label: 'Pages', icon: Layers },
   { id: 'accounts', label: 'Accounts', icon: Link2 },
   { id: 'analytics', label: 'Analytics', icon: BarChart3 },
@@ -472,6 +475,15 @@ export function WorkspaceShell({
               readyTokenHints={readyTokenHints}
               onOpenAccounts={() => setTab('accounts')}
               onReload={(msg) => loadWorkspace(true, msg, true)}
+              onNotify={(msg) => showToast(msg)}
+            />
+          ) : tab === 'images' ? (
+            <ImagePostSection
+              accounts={accounts}
+              pages={pages}
+              sealedTokens={sealedTokens}
+              readyTokenHints={readyTokenHints}
+              onOpenAccounts={() => setTab('accounts')}
               onNotify={(msg) => showToast(msg)}
             />
           ) : tab === 'pages' ? (

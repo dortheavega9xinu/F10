@@ -8,6 +8,7 @@ import {
   PutObjectCommand,
   GetObjectCommand,
   DeleteObjectCommand,
+  ListObjectsV2Command,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
@@ -21,6 +22,13 @@ const REEL_UPLOAD_TIMEOUT_MS = 120_000;
 const MAX_REEL_BYTES = 500 * 1024 * 1024; // 500 MB legacy chunked limit
 const MAX_CHUNK_BYTES = 4 * 1024 * 1024 + 256 * 1024; // ~4.25 MB max per chunk request
 const MAX_R2_VIDEO_BYTES = 1024 * 1024 * 1024; // 1 GB direct Cloudflare R2 upload limit
+const MAX_R2_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB per scheduled image
+const MAX_PHOTO_JOB_ITEMS = 100;
+const PHOTO_JOB_PREFIX = 'photo-jobs/';
+const PHOTO_JOB_TTL_MS = 14 * 24 * 60 * 60 * 1000; // Auto-clean finished manifests after 14 days
+const PHOTO_JOB_LEASE_MS = 90 * 1000; // Lease to prevent concurrent double-processing
+const PHOTO_JOB_SPACING_MS = 1500; // Gentle spacing between Graph API calls
+const PHOTO_JOB_MAX_ATTEMPTS = 12;
 const R2_PRESIGN_PUT_EXPIRES_SEC = 15 * 60; // 15 min for browser upload
 const R2_PRESIGN_GET_EXPIRES_SEC = 60 * 60; // 60 min for Meta video ingestion
 const REEL_SESSION_TTL_MS = 10 * 60 * 1000; // 10 minutes
@@ -112,16 +120,39 @@ function getSafeVideoExtension(fileName: string, contentType: string): string {
   return 'mp4';
 }
 
-function isSafeR2ObjectKey(uid: string, rawKey: unknown): string | null {
+function getSafeImageExtension(fileName: string, contentType: string): string {
+  const match = fileName.toLowerCase().match(/\.([a-z0-9]{2,5})$/);
+  if (match && ['jpg', 'jpeg', 'png', 'webp'].includes(match[1])) {
+    return match[1] === 'jpeg' ? 'jpg' : match[1];
+  }
+  if (contentType === 'image/png') return 'png';
+  if (contentType === 'image/webp') return 'webp';
+  return 'jpg';
+}
+
+function getSafeImageMimeType(rawType: string): 'image/jpeg' | 'image/png' | 'image/webp' | null {
+  const t = rawType.trim().toLowerCase();
+  if (t === 'image/jpeg' || t === 'image/jpg') return 'image/jpeg';
+  if (t === 'image/png') return 'image/png';
+  if (t === 'image/webp') return 'image/webp';
+  return null;
+}
+
+function isSafeR2ObjectKey(
+  uid: string,
+  rawKey: unknown,
+  allowedPrefix?: 'reels' | 'images'
+): string | null {
   if (typeof rawKey !== 'string') return null;
   const trimmed = rawKey.trim();
-  const prefix = `reels/${uid}/`;
-  if (!trimmed.startsWith(prefix)) return null;
   if (trimmed.length > 240) return null;
   if (trimmed.includes('..') || trimmed.includes('\\') || trimmed.includes('?')) {
     return null;
   }
-  if (!/^reels\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+$/.test(trimmed)) return null;
+  const prefixes: ('reels' | 'images')[] = allowedPrefix ? [allowedPrefix] : ['reels', 'images'];
+  const matchedPrefix = prefixes.find((p) => trimmed.startsWith(`${p}/${uid}/`));
+  if (!matchedPrefix) return null;
+  if (!/^(reels|images)\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+$/.test(trimmed)) return null;
   return trimmed;
 }
 
@@ -1617,23 +1648,47 @@ export function createMetaApiApp(): express.Express {
         return;
       }
 
-      const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName.trim() : 'reel.mp4';
+      const isImage = req.body?.kind === 'image';
+      const fileName =
+        typeof req.body?.fileName === 'string'
+          ? req.body.fileName.trim()
+          : isImage
+          ? 'image.jpg'
+          : 'reel.mp4';
       const rawType = typeof req.body?.contentType === 'string' ? req.body.contentType.trim().toLowerCase() : '';
-      const contentType = rawType.startsWith('video/') ? rawType : 'video/mp4';
       const fileSize = Number(req.body?.fileSize);
 
       if (!Number.isFinite(fileSize) || fileSize <= 0) {
-        res.status(400).json({ error: 'Invalid video file size.' });
-        return;
-      }
-      if (fileSize > MAX_R2_VIDEO_BYTES) {
-        res.status(413).json({ error: 'Video exceeds the 1 GB Cloudflare R2 upload limit.' });
+        res.status(400).json({ error: isImage ? 'Invalid image file size.' : 'Invalid video file size.' });
         return;
       }
 
+      let contentType: string;
+      let objectKey: string;
       const uid = req.uid as string;
-      const ext = getSafeVideoExtension(fileName, contentType);
-      const objectKey = `reels/${uid}/${Date.now()}_${crypto.randomBytes(8).toString('hex')}.${ext}`;
+
+      if (isImage) {
+        const safeImgType = getSafeImageMimeType(rawType);
+        if (!safeImgType) {
+          res.status(400).json({ error: 'Only JPG, PNG, and WebP images are supported.' });
+          return;
+        }
+        if (fileSize > MAX_R2_IMAGE_BYTES) {
+          res.status(413).json({ error: 'Image exceeds the 10 MB upload limit.' });
+          return;
+        }
+        contentType = safeImgType;
+        const ext = getSafeImageExtension(fileName, contentType);
+        objectKey = `images/${uid}/${Date.now()}_${crypto.randomBytes(8).toString('hex')}.${ext}`;
+      } else {
+        contentType = rawType.startsWith('video/') ? rawType : 'video/mp4';
+        if (fileSize > MAX_R2_VIDEO_BYTES) {
+          res.status(413).json({ error: 'Video exceeds the 1 GB Cloudflare R2 upload limit.' });
+          return;
+        }
+        const ext = getSafeVideoExtension(fileName, contentType);
+        objectKey = `reels/${uid}/${Date.now()}_${crypto.randomBytes(8).toString('hex')}.${ext}`;
+      }
 
       try {
         const s3 = getR2Client(config);
@@ -2528,6 +2583,977 @@ export function createMetaApiApp(): express.Express {
       });
     }
   );
+
+  // Schedule a Page photo post natively on Facebook using an image uploaded to Cloudflare R2
+  app.post(
+    '/api/meta/photos/schedule',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { config, missing } = getR2Status();
+      if (!config) {
+        res.status(503).json({
+          r2NotConfigured: true,
+          missing,
+          error: `Cloudflare R2 is not configured yet. Missing: ${missing.join(', ')}.`,
+        });
+        return;
+      }
+
+      const uid = req.uid as string;
+      const pageId = isValidMetaPageId(req.body?.pageId);
+      if (!pageId) {
+        res.status(400).json({
+          error: 'Selected page is missing a valid numeric Facebook Page ID. Sync your account first.',
+        });
+        return;
+      }
+
+      const objectKey = isSafeR2ObjectKey(uid, req.body?.objectKey, 'images');
+      if (!objectKey) {
+        res.status(400).json({ error: 'Invalid uploaded image reference.' });
+        return;
+      }
+
+      const rawScheduled = Number(req.body?.scheduledPublishTime);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const minSec = nowSec + 10 * 60; // Meta requires >= 10 min in future
+      const maxSec = nowSec + 29 * 24 * 60 * 60; // Safe inside Meta's 30-day API scheduling cap
+      if (!Number.isInteger(rawScheduled) || rawScheduled < minSec || rawScheduled > maxSec) {
+        res.status(400).json({
+          error: 'Scheduled time must be between 10 minutes and 29 days from now.',
+        });
+        return;
+      }
+
+      const rawMessage = typeof req.body?.message === 'string' ? req.body.message : '';
+      const message = rawMessage.trim().slice(0, 2200);
+
+      const fbUserId = isValidMetaId(req.body?.fbUserId);
+      let accessToken: string | null = null;
+      if (fbUserId) {
+        sweepExpiredAccountTokens();
+        const cached = accountTokenVault.get(`${uid}:${fbUserId}`);
+        if (cached && cached.uid === uid) {
+          accessToken = cached.accessToken;
+        } else {
+          const unsealed = unsealMetaToken(uid, fbUserId, req.body?.sealedToken);
+          if (unsealed) {
+            cacheAccountToken(uid, fbUserId, unsealed);
+            accessToken = unsealed;
+          }
+        }
+      }
+
+      if (!accessToken) {
+        res.status(401).json({
+          tokenIssue: true,
+          error: 'No active stored token found for this account. Reconnect in Accounts and try again.',
+        });
+        return;
+      }
+
+      // Resolve Page Access Token (Meta requires Page token for published=false scheduling)
+      let pageAccessToken: string | null = null;
+      let pageName = 'Facebook Page';
+
+      const directPageRes = await fetchGraphJson<{
+        id?: string;
+        name?: string;
+        access_token?: string;
+      }>(`/${pageId}?fields=id,name,access_token`, accessToken);
+
+      if (directPageRes.ok && directPageRes.data.access_token) {
+        pageAccessToken = directPageRes.data.access_token;
+        pageName = String(directPageRes.data.name ?? pageName).slice(0, 120);
+      } else {
+        const mePageRes = await fetchGraphJson<{ id?: string; name?: string }>(
+          '/me?fields=id,name',
+          accessToken
+        );
+        if (mePageRes.ok && String(mePageRes.data.id ?? '') === pageId) {
+          pageAccessToken = accessToken;
+          pageName = String(mePageRes.data.name ?? pageName).slice(0, 120);
+        } else {
+          const isTokenErr = !directPageRes.ok && isMetaTokenIssueCode(directPageRes.code);
+          if (isTokenErr && fbUserId) {
+            accountTokenVault.delete(`${uid}:${fbUserId}`);
+          }
+          res.status(isTokenErr ? 401 : 400).json({
+            tokenIssue: isTokenErr || directPageRes.ok,
+            error: directPageRes.ok
+              ? 'Could not retrieve a Page access token for this Page. Ensure pages_manage_posts permission is granted.'
+              : directPageRes.message,
+          });
+          return;
+        }
+      }
+
+      let fileUrl: string;
+      const s3 = getR2Client(config);
+      if (config.publicBaseUrl) {
+        fileUrl = `${config.publicBaseUrl}/${encodeObjectKeyPath(objectKey)}`;
+      } else {
+        try {
+          fileUrl = await getSignedUrl(
+            s3,
+            new GetObjectCommand({
+              Bucket: config.bucketName,
+              Key: objectKey,
+            }),
+            { expiresIn: R2_PRESIGN_GET_EXPIRES_SEC }
+          );
+        } catch {
+          res.status(500).json({
+            error: 'Could not generate a Cloudflare R2 download URL for Facebook.',
+          });
+          return;
+        }
+      }
+
+      const photoRes = await postGraphForm<{
+        id?: string;
+        post_id?: string;
+      }>(`/${encodeURIComponent(pageId)}/photos`, pageAccessToken, {
+        url: fileUrl,
+        published: 'false',
+        scheduled_publish_time: String(rawScheduled),
+        ...(message ? { message } : {}),
+      });
+
+      if (!photoRes.ok) {
+        res.status(photoRes.status >= 500 ? 502 : 400).json({
+          tokenIssue: isMetaTokenIssueCode(photoRes.code),
+          error: photoRes.message,
+        });
+        return;
+      }
+
+      // Immediately delete temporary image from R2 once Meta has downloaded & scheduled it
+      try {
+        await s3.send(
+          new DeleteObjectCommand({
+            Bucket: config.bucketName,
+            Key: objectKey,
+          })
+        );
+      } catch {
+        // Best-effort cleanup
+      }
+
+      res.json({
+        ok: true,
+        photoId: photoRes.data.id ? String(photoRes.data.id) : null,
+        postId: photoRes.data.post_id ? String(photoRes.data.post_id) : null,
+        pageId,
+        pageName,
+        scheduledPublishTime: rawScheduled,
+      });
+    }
+  );
+
+  // =========================================================================
+  // Server-backed Image Post queue (persisted in Cloudflare R2)
+  // User uploads images -> enqueue once -> backend slowly schedules each
+  // photo on Facebook with backoff on rate limits -> deletes each image from
+  // R2 immediately after Facebook confirms it.
+  // =========================================================================
+
+  type PhotoQueueItemStatus = 'pending' | 'scheduled' | 'error';
+  type PhotoQueueJobStatus =
+    | 'queued'
+    | 'processing'
+    | 'rate_limited'
+    | 'needs_token'
+    | 'completed'
+    | 'completed_with_errors';
+
+  interface PhotoQueueItemRecord {
+    id: string;
+    fileName: string;
+    objectKey: string; // Cleared once deleted from R2
+    message: string;
+    scheduledPublishTime: number;
+    adjustedFrom?: number;
+    status: PhotoQueueItemStatus;
+    attempts: number;
+    postId?: string | null;
+    photoId?: string | null;
+    error?: string;
+    completedAt?: number;
+  }
+
+  interface PhotoQueueJobRecord {
+    jobId: string;
+    ownerUid: string;
+    fbUserId: string;
+    pageId: string;
+    pageName: string;
+    sealedPageToken: string; // AES-256-GCM sealed with AAD; wiped when job finishes
+    status: PhotoQueueJobStatus;
+    createdAt: number;
+    updatedAt: number;
+    completedAt?: number;
+    nextAttemptAt: number;
+    processingUntil: number;
+    rateLimitMessage?: string;
+    items: PhotoQueueItemRecord[];
+  }
+
+  const activePhotoJobKeys = new Set<string>();
+
+  function isValidPhotoJobId(raw: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    return /^[a-zA-Z0-9_-]{8,80}$/.test(trimmed) ? trimmed : null;
+  }
+
+  function isMetaRateLimitOrTransient(status: number, code?: number): boolean {
+    if (status === 429 || status >= 500) return true;
+    return code === 4 || code === 17 || code === 32 || code === 368 || code === 613 || code === 80001;
+  }
+
+  function photoJobR2Key(uid: string, jobId: string): string {
+    return `${PHOTO_JOB_PREFIX}${uid}/${jobId}.json`;
+  }
+
+  function toPublicPhotoJob(job: PhotoQueueJobRecord) {
+    const scheduledCount = job.items.filter((i) => i.status === 'scheduled').length;
+    const pendingCount = job.items.filter((i) => i.status === 'pending').length;
+    const errorCount = job.items.filter((i) => i.status === 'error').length;
+    return {
+      jobId: job.jobId,
+      pageId: job.pageId,
+      pageName: job.pageName,
+      status: job.status,
+      createdAt: job.createdAt,
+      updatedAt: job.updatedAt,
+      completedAt: job.completedAt ?? null,
+      nextAttemptAt: job.nextAttemptAt,
+      rateLimitMessage: job.rateLimitMessage ?? null,
+      totalCount: job.items.length,
+      scheduledCount,
+      pendingCount,
+      errorCount,
+      items: job.items.map((i) => ({
+        id: i.id,
+        fileName: i.fileName,
+        message: i.message,
+        scheduledPublishTime: i.scheduledPublishTime,
+        adjustedFrom: i.adjustedFrom ?? null,
+        status: i.status,
+        attempts: i.attempts,
+        postId: i.postId ?? null,
+        photoId: i.photoId ?? null,
+        error: i.error ?? null,
+        completedAt: i.completedAt ?? null,
+      })),
+    };
+  }
+
+  async function readR2Json<T>(
+    s3: S3Client,
+    bucketName: string,
+    key: string
+  ): Promise<T | null> {
+    try {
+      const out = await s3.send(new GetObjectCommand({ Bucket: bucketName, Key: key }));
+      const raw = await out.Body?.transformToString('utf-8');
+      if (!raw) return null;
+      return JSON.parse(raw) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  async function writeR2Json(
+    s3: S3Client,
+    bucketName: string,
+    key: string,
+    payload: unknown
+  ): Promise<void> {
+    await s3.send(
+      new PutObjectCommand({
+        Bucket: bucketName,
+        Key: key,
+        Body: JSON.stringify(payload),
+        ContentType: 'application/json; charset=utf-8',
+      })
+    );
+  }
+
+  async function deleteR2ObjectSafe(
+    s3: S3Client,
+    bucketName: string,
+    key: string
+  ): Promise<void> {
+    if (!key) return;
+    try {
+      await s3.send(new DeleteObjectCommand({ Bucket: bucketName, Key: key }));
+    } catch {
+      // Best-effort cleanup
+    }
+  }
+
+  function delayMs(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  async function processPhotoJobByKey(
+    s3: S3Client,
+    config: R2Config,
+    jobKey: string,
+    maxItemsPerRun: number
+  ): Promise<{
+    job: PhotoQueueJobRecord | null;
+    processed: number;
+    rateLimited: boolean;
+  }> {
+    if (activePhotoJobKeys.has(jobKey)) {
+      const current = await readR2Json<PhotoQueueJobRecord>(s3, config.bucketName, jobKey);
+      return { job: current, processed: 0, rateLimited: false };
+    }
+
+    activePhotoJobKeys.add(jobKey);
+    try {
+      const job = await readR2Json<PhotoQueueJobRecord>(s3, config.bucketName, jobKey);
+      if (!job || !job.jobId || !job.ownerUid || !Array.isArray(job.items)) {
+        return { job: null, processed: 0, rateLimited: false };
+      }
+
+      const now = Date.now();
+
+      // Auto-purge finished manifests older than 14 days
+      if (
+        (job.status === 'completed' || job.status === 'completed_with_errors') &&
+        job.completedAt &&
+        now - job.completedAt > PHOTO_JOB_TTL_MS
+      ) {
+        await deleteR2ObjectSafe(s3, config.bucketName, jobKey);
+        return { job: null, processed: 0, rateLimited: false };
+      }
+
+      // Skip terminal jobs or paused jobs waiting on backoff / user reconnect
+      if (
+        job.status === 'completed' ||
+        job.status === 'completed_with_errors' ||
+        job.status === 'needs_token'
+      ) {
+        return { job, processed: 0, rateLimited: false };
+      }
+      if (job.nextAttemptAt > now) {
+        return { job, processed: 0, rateLimited: job.status === 'rate_limited' };
+      }
+      if (job.processingUntil > now) {
+        return { job, processed: 0, rateLimited: false };
+      }
+
+      const pendingIndices = job.items
+        .map((it, idx) => (it.status === 'pending' ? idx : -1))
+        .filter((idx) => idx >= 0);
+
+      if (pendingIndices.length === 0) {
+        const hasErrors = job.items.some((i) => i.status === 'error');
+        job.status = hasErrors ? 'completed_with_errors' : 'completed';
+        job.completedAt = now;
+        job.updatedAt = now;
+        job.processingUntil = 0;
+        job.sealedPageToken = '';
+        await writeR2Json(s3, config.bucketName, jobKey, job);
+        return { job, processed: 0, rateLimited: false };
+      }
+
+      // Unseal encrypted Page Access Token
+      const pageAccessToken = unsealWithAad(
+        `photo-job:${job.ownerUid}:${job.jobId}`,
+        job.sealedPageToken,
+        4096
+      );
+      if (!pageAccessToken) {
+        job.status = 'needs_token';
+        job.rateLimitMessage =
+          'Saved Page token could not be decrypted (key rotated or expired). Click Resume & Reconnect to finish remaining images.';
+        job.processingUntil = 0;
+        job.updatedAt = now;
+        await writeR2Json(s3, config.bucketName, jobKey, job);
+        return { job, processed: 0, rateLimited: false };
+      }
+
+      // Claim short lease
+      job.status = 'processing';
+      job.processingUntil = now + PHOTO_JOB_LEASE_MS;
+      job.rateLimitMessage = undefined;
+      job.updatedAt = now;
+      await writeR2Json(s3, config.bucketName, jobKey, job);
+
+      let processed = 0;
+      let rateLimited = false;
+
+      for (let p = 0; p < pendingIndices.length && processed < maxItemsPerRun; p++) {
+        const idx = pendingIndices[p];
+        const item = job.items[idx];
+        const nowSec = Math.floor(Date.now() / 1000);
+        const minMetaSec = nowSec + 10 * 60; // Strict 10-minute minimum rule
+        const maxMetaSec = nowSec + 29 * 24 * 60 * 60;
+
+        let targetSec = item.scheduledPublishTime;
+        if (targetSec < minMetaSec) {
+          if (targetSec >= nowSec - 6 * 60 * 60) {
+            // Slipped inside 10 min while waiting in rate-limit queue -> safely bump to +11 min
+            if (!item.adjustedFrom) item.adjustedFrom = targetSec;
+            targetSec = nowSec + 11 * 60;
+            item.scheduledPublishTime = targetSec;
+          } else {
+            item.status = 'error';
+            item.error = 'Scheduled time passed before the queue reached this image.';
+            item.completedAt = Date.now();
+            await deleteR2ObjectSafe(s3, config.bucketName, item.objectKey);
+            item.objectKey = '';
+            processed += 1;
+            job.updatedAt = Date.now();
+            await writeR2Json(s3, config.bucketName, jobKey, job);
+            continue;
+          }
+        }
+
+        if (targetSec > maxMetaSec) {
+          item.status = 'error';
+          item.error = 'Scheduled time exceeds Facebook’s 29-day API scheduling limit.';
+          item.completedAt = Date.now();
+          await deleteR2ObjectSafe(s3, config.bucketName, item.objectKey);
+          item.objectKey = '';
+          processed += 1;
+          job.updatedAt = Date.now();
+          await writeR2Json(s3, config.bucketName, jobKey, job);
+          continue;
+        }
+
+        if (!isSafeR2ObjectKey(job.ownerUid, item.objectKey, 'images')) {
+          item.status = 'error';
+          item.error = 'Queued image file reference is no longer valid.';
+          item.objectKey = '';
+          item.completedAt = Date.now();
+          processed += 1;
+          job.updatedAt = Date.now();
+          await writeR2Json(s3, config.bucketName, jobKey, job);
+          continue;
+        }
+
+        let fileUrl: string;
+        if (config.publicBaseUrl) {
+          fileUrl = `${config.publicBaseUrl}/${encodeObjectKeyPath(item.objectKey)}`;
+        } else {
+          try {
+            fileUrl = await getSignedUrl(
+              s3,
+              new GetObjectCommand({
+                Bucket: config.bucketName,
+                Key: item.objectKey,
+              }),
+              { expiresIn: R2_PRESIGN_GET_EXPIRES_SEC }
+            );
+          } catch {
+            // Transient R2 signing error — keep image & retry later
+            item.attempts += 1;
+            const waitMs = Math.min(15 * 60 * 1000, 60 * 1000 * Math.pow(2, item.attempts - 1));
+            job.status = 'rate_limited';
+            job.nextAttemptAt = Date.now() + waitMs;
+            job.rateLimitMessage = 'Temporary storage error while reading image. Retrying automatically.';
+            rateLimited = true;
+            break;
+          }
+        }
+
+        const photoRes = await postGraphForm<{ id?: string; post_id?: string }>(
+          `/${encodeURIComponent(job.pageId)}/photos`,
+          pageAccessToken,
+          {
+            url: fileUrl,
+            published: 'false',
+            scheduled_publish_time: String(targetSec),
+            ...(item.message ? { message: item.message } : {}),
+          }
+        );
+
+        item.attempts += 1;
+        processed += 1;
+
+        if (photoRes.ok) {
+          item.status = 'scheduled';
+          item.photoId = photoRes.data.id ? String(photoRes.data.id) : null;
+          item.postId = photoRes.data.post_id ? String(photoRes.data.post_id) : null;
+          item.error = undefined;
+          item.completedAt = Date.now();
+          // Immediately delete image from R2 once Facebook accepts & schedules it
+          await deleteR2ObjectSafe(s3, config.bucketName, item.objectKey);
+          item.objectKey = '';
+        } else if (isMetaTokenIssueCode(photoRes.code)) {
+          // Keep image safely in R2 so user can reconnect & resume
+          job.status = 'needs_token';
+          job.rateLimitMessage = photoRes.message;
+          job.processingUntil = 0;
+          job.updatedAt = Date.now();
+          await writeR2Json(s3, config.bucketName, jobKey, job);
+          return { job, processed, rateLimited: false };
+        } else if (isMetaRateLimitOrTransient(photoRes.status, photoRes.code)) {
+          if (item.attempts >= PHOTO_JOB_MAX_ATTEMPTS) {
+            item.status = 'error';
+            item.error = photoRes.message;
+            item.completedAt = Date.now();
+            await deleteR2ObjectSafe(s3, config.bucketName, item.objectKey);
+            item.objectKey = '';
+          } else {
+            // Keep image safely in R2 and back off exponentially
+            const waitMs = Math.min(30 * 60 * 1000, 60 * 1000 * Math.pow(2, item.attempts - 1));
+            job.status = 'rate_limited';
+            job.nextAttemptAt = Date.now() + waitMs;
+            job.rateLimitMessage = `Facebook rate limit or temporary pause (${photoRes.message}). Retrying automatically.`;
+            job.processingUntil = 0;
+            job.updatedAt = Date.now();
+            await writeR2Json(s3, config.bucketName, jobKey, job);
+            rateLimited = true;
+            return { job, processed, rateLimited };
+          }
+        } else {
+          // Permanent item error — remove broken image from R2 and continue batch
+          item.status = 'error';
+          item.error = photoRes.message;
+          item.completedAt = Date.now();
+          await deleteR2ObjectSafe(s3, config.bucketName, item.objectKey);
+          item.objectKey = '';
+        }
+
+        // Persist progress after every single item so nothing is ever double-scheduled
+        const stillPending = job.items.some((i) => i.status === 'pending');
+        if (!stillPending) {
+          const hasErrors = job.items.some((i) => i.status === 'error');
+          job.status = hasErrors ? 'completed_with_errors' : 'completed';
+          job.completedAt = Date.now();
+          job.sealedPageToken = '';
+          job.processingUntil = 0;
+          job.updatedAt = Date.now();
+          await writeR2Json(s3, config.bucketName, jobKey, job);
+          break;
+        } else {
+          job.processingUntil = Date.now() + PHOTO_JOB_LEASE_MS;
+          job.updatedAt = Date.now();
+          await writeR2Json(s3, config.bucketName, jobKey, job);
+        }
+
+        if (p < pendingIndices.length - 1 && processed < maxItemsPerRun) {
+          await delayMs(PHOTO_JOB_SPACING_MS);
+        }
+      }
+
+      // Release lease cleanly if items are still waiting for the next tick
+      if (job.items.some((i) => i.status === 'pending') && job.status === 'processing') {
+        job.status = 'queued';
+        job.processingUntil = 0;
+        job.nextAttemptAt = Date.now() + 2500;
+        job.updatedAt = Date.now();
+        await writeR2Json(s3, config.bucketName, jobKey, job);
+      }
+
+      return { job, processed, rateLimited };
+    } finally {
+      activePhotoJobKeys.delete(jobKey);
+    }
+  }
+
+  // Enqueue a whole batch of already-uploaded R2 images for safe backend scheduling
+  app.post(
+    '/api/meta/photos/enqueue',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { config, missing } = getR2Status();
+      if (!config) {
+        res.status(503).json({
+          r2NotConfigured: true,
+          missing,
+          error: `Cloudflare R2 is not configured yet. Missing: ${missing.join(', ')}.`,
+        });
+        return;
+      }
+
+      const uid = req.uid as string;
+      const pageId = isValidMetaPageId(req.body?.pageId);
+      if (!pageId) {
+        res.status(400).json({
+          error: 'Selected page is missing a valid numeric Facebook Page ID. Sync your account first.',
+        });
+        return;
+      }
+
+      const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+      if (rawItems.length === 0 || rawItems.length > MAX_PHOTO_JOB_ITEMS) {
+        res.status(400).json({
+          error: `Batch must contain between 1 and ${MAX_PHOTO_JOB_ITEMS} images.`,
+        });
+        return;
+      }
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const minSec = nowSec + 10 * 60; // Strict 10-minute minimum lead time
+      const maxSec = nowSec + 29 * 24 * 60 * 60;
+
+      const validatedItems: PhotoQueueItemRecord[] = [];
+      for (let i = 0; i < rawItems.length; i++) {
+        const entry = rawItems[i] as {
+          objectKey?: unknown;
+          fileName?: unknown;
+          message?: unknown;
+          scheduledPublishTime?: unknown;
+        };
+        const objectKey = isSafeR2ObjectKey(uid, entry?.objectKey, 'images');
+        if (!objectKey) {
+          res.status(400).json({ error: `Image #${i + 1} has an invalid upload reference.` });
+          return;
+        }
+        const scheduledPublishTime = Number(entry?.scheduledPublishTime);
+        if (
+          !Number.isInteger(scheduledPublishTime) ||
+          scheduledPublishTime < minSec ||
+          scheduledPublishTime > maxSec
+        ) {
+          res.status(400).json({
+            error: `Image #${i + 1} scheduled time must be at least 10 minutes from now and within 29 days.`,
+          });
+          return;
+        }
+        const fileName =
+          typeof entry?.fileName === 'string' && entry.fileName.trim()
+            ? entry.fileName.trim().slice(0, 120)
+            : `image-${i + 1}.jpg`;
+        const message =
+          typeof entry?.message === 'string' ? entry.message.trim().slice(0, 2200) : '';
+
+        validatedItems.push({
+          id: `item_${i + 1}_${crypto.randomBytes(4).toString('hex')}`,
+          fileName,
+          objectKey,
+          message,
+          scheduledPublishTime,
+          status: 'pending',
+          attempts: 0,
+        });
+      }
+
+      const fbUserId = isValidMetaId(req.body?.fbUserId);
+      let accessToken: string | null = null;
+      if (fbUserId) {
+        sweepExpiredAccountTokens();
+        const cached = accountTokenVault.get(`${uid}:${fbUserId}`);
+        if (cached && cached.uid === uid) {
+          accessToken = cached.accessToken;
+        } else {
+          const unsealed = unsealMetaToken(uid, fbUserId, req.body?.sealedToken);
+          if (unsealed) {
+            cacheAccountToken(uid, fbUserId, unsealed);
+            accessToken = unsealed;
+          }
+        }
+      }
+
+      if (!accessToken || !fbUserId) {
+        res.status(401).json({
+          tokenIssue: true,
+          error: 'No active stored token found for this account. Reconnect in Accounts and try again.',
+        });
+        return;
+      }
+
+      // Resolve Page Access Token once up front so failures happen immediately
+      let pageAccessToken: string | null = null;
+      let pageName =
+        typeof req.body?.pageName === 'string' && req.body.pageName.trim()
+          ? req.body.pageName.trim().slice(0, 120)
+          : 'Facebook Page';
+
+      const directPageRes = await fetchGraphJson<{
+        id?: string;
+        name?: string;
+        access_token?: string;
+      }>(`/${pageId}?fields=id,name,access_token`, accessToken);
+
+      if (directPageRes.ok && directPageRes.data.access_token) {
+        pageAccessToken = directPageRes.data.access_token;
+        pageName = String(directPageRes.data.name ?? pageName).slice(0, 120);
+      } else {
+        const mePageRes = await fetchGraphJson<{ id?: string; name?: string }>(
+          '/me?fields=id,name',
+          accessToken
+        );
+        if (mePageRes.ok && String(mePageRes.data.id ?? '') === pageId) {
+          pageAccessToken = accessToken;
+          pageName = String(mePageRes.data.name ?? pageName).slice(0, 120);
+        } else {
+          const isTokenErr = !directPageRes.ok && isMetaTokenIssueCode(directPageRes.code);
+          if (isTokenErr) {
+            accountTokenVault.delete(`${uid}:${fbUserId}`);
+          }
+          res.status(isTokenErr ? 401 : 400).json({
+            tokenIssue: isTokenErr || directPageRes.ok,
+            error: directPageRes.ok
+              ? 'Could not retrieve a Page access token for this Page. Ensure pages_manage_posts permission is granted.'
+              : directPageRes.message,
+          });
+          return;
+        }
+      }
+
+      const jobId = `pjob_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
+      const sealedPageToken = sealWithAad(`photo-job:${uid}:${jobId}`, pageAccessToken);
+      const now = Date.now();
+      const job: PhotoQueueJobRecord = {
+        jobId,
+        ownerUid: uid,
+        fbUserId,
+        pageId,
+        pageName,
+        sealedPageToken,
+        status: 'queued',
+        createdAt: now,
+        updatedAt: now,
+        nextAttemptAt: 0,
+        processingUntil: 0,
+        items: validatedItems,
+      };
+
+      const s3 = getR2Client(config);
+      const key = photoJobR2Key(uid, jobId);
+      try {
+        await writeR2Json(s3, config.bucketName, key, job);
+      } catch {
+        res.status(500).json({ error: 'Could not save scheduled queue job to Cloudflare R2.' });
+        return;
+      }
+
+      // Kick off processing immediately in the background on long-lived Node servers
+      void processPhotoJobByKey(s3, config, key, 2).catch(() => {
+        // Errors are recorded inside the job JSON
+      });
+
+      res.status(202).json({
+        ok: true,
+        persistentKeyConfigured: HAS_PERSISTENT_ENCRYPTION_KEY,
+        cronConfigured: Boolean(process.env.CRON_SECRET?.trim()),
+        job: toPublicPhotoJob(job),
+      });
+    }
+  );
+
+  // List caller's own background photo queue jobs (strictly scoped by UID)
+  app.get(
+    '/api/meta/photos/jobs',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { config } = getR2Status();
+      if (!config) {
+        res.json({ jobs: [], r2NotConfigured: true });
+        return;
+      }
+
+      const uid = req.uid as string;
+      const s3 = getR2Client(config);
+      const prefix = `${PHOTO_JOB_PREFIX}${uid}/`;
+      try {
+        const listed = await s3.send(
+          new ListObjectsV2Command({
+            Bucket: config.bucketName,
+            Prefix: prefix,
+            MaxKeys: 50,
+          })
+        );
+        const keys = (listed.Contents || [])
+          .map((obj) => obj.Key)
+          .filter((k): k is string => Boolean(k && k.endsWith('.json')));
+
+        const now = Date.now();
+        const jobs: ReturnType<typeof toPublicPhotoJob>[] = [];
+        for (const key of keys) {
+          const job = await readR2Json<PhotoQueueJobRecord>(s3, config.bucketName, key);
+          if (!job || job.ownerUid !== uid) continue;
+          if (
+            (job.status === 'completed' || job.status === 'completed_with_errors') &&
+            job.completedAt &&
+            now - job.completedAt > PHOTO_JOB_TTL_MS
+          ) {
+            await deleteR2ObjectSafe(s3, config.bucketName, key);
+            continue;
+          }
+          jobs.push(toPublicPhotoJob(job));
+        }
+
+        jobs.sort((a, b) => b.createdAt - a.createdAt);
+        res.json({
+          jobs,
+          cronConfigured: Boolean(process.env.CRON_SECRET?.trim()),
+          persistentKeyConfigured: HAS_PERSISTENT_ENCRYPTION_KEY,
+        });
+      } catch {
+        res.status(500).json({ error: 'Could not load scheduled photo queue jobs.' });
+      }
+    }
+  );
+
+  // Trigger a gentle backend step for one user-owned job (also supports re-supplying a fresh token)
+  app.post(
+    '/api/meta/photos/jobs/:jobId/tick',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { config } = getR2Status();
+      if (!config) {
+        res.status(503).json({ error: 'Cloudflare R2 is not configured.' });
+        return;
+      }
+
+      const uid = req.uid as string;
+      const jobId = isValidPhotoJobId(req.params.jobId);
+      if (!jobId) {
+        res.status(400).json({ error: 'Invalid job ID.' });
+        return;
+      }
+
+      const s3 = getR2Client(config);
+      const key = photoJobR2Key(uid, jobId);
+
+      // Optional token refresh when resuming a needs_token job
+      if (req.body?.sealedToken || req.body?.fbUserId) {
+        const existing = await readR2Json<PhotoQueueJobRecord>(s3, config.bucketName, key);
+        if (!existing || existing.ownerUid !== uid) {
+          res.status(404).json({ error: 'Queue job not found.' });
+          return;
+        }
+        const fbUserId = isValidMetaId(req.body?.fbUserId) || existing.fbUserId;
+        let userToken = accountTokenVault.get(`${uid}:${fbUserId}`)?.accessToken ?? null;
+        if (!userToken && req.body?.sealedToken) {
+          userToken = unsealMetaToken(uid, fbUserId, req.body?.sealedToken);
+        }
+        if (userToken) {
+          const directPageRes = await fetchGraphJson<{ access_token?: string }>(
+            `/${existing.pageId}?fields=access_token`,
+            userToken
+          );
+          if (directPageRes.ok && directPageRes.data.access_token) {
+            existing.sealedPageToken = sealWithAad(
+              `photo-job:${uid}:${existing.jobId}`,
+              directPageRes.data.access_token
+            );
+            existing.status = 'queued';
+            existing.nextAttemptAt = 0;
+            existing.rateLimitMessage = undefined;
+            existing.updatedAt = Date.now();
+            await writeR2Json(s3, config.bucketName, key, existing);
+          }
+        }
+      }
+
+      const result = await processPhotoJobByKey(s3, config, key, 4);
+      if (!result.job) {
+        res.status(404).json({ error: 'Queue job not found.' });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        processed: result.processed,
+        rateLimited: result.rateLimited,
+        job: toPublicPhotoJob(result.job),
+      });
+    }
+  );
+
+  // Cancel & delete a user-owned photo job (cleans up any remaining unscheduled R2 images)
+  app.delete(
+    '/api/meta/photos/jobs/:jobId',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { config } = getR2Status();
+      if (!config) {
+        res.status(503).json({ error: 'Cloudflare R2 is not configured.' });
+        return;
+      }
+
+      const uid = req.uid as string;
+      const jobId = isValidPhotoJobId(req.params.jobId);
+      if (!jobId) {
+        res.status(400).json({ error: 'Invalid job ID.' });
+        return;
+      }
+
+      const s3 = getR2Client(config);
+      const key = photoJobR2Key(uid, jobId);
+      const job = await readR2Json<PhotoQueueJobRecord>(s3, config.bucketName, key);
+      if (!job || job.ownerUid !== uid) {
+        res.status(404).json({ error: 'Queue job not found.' });
+        return;
+      }
+
+      for (const item of job.items) {
+        if (item.status === 'pending' && isSafeR2ObjectKey(uid, item.objectKey, 'images')) {
+          await deleteR2ObjectSafe(s3, config.bucketName, item.objectKey);
+        }
+      }
+      await deleteR2ObjectSafe(s3, config.bucketName, key);
+
+      res.json({ ok: true });
+    }
+  );
+
+  // Background worker function callable by both /api/cron/photo-queue and server.ts interval
+  const runGlobalPhotoQueueSweep = async (maxJobs = 5, maxItemsPerJob = 3) => {
+    const { config } = getR2Status();
+    if (!config) return { jobsChecked: 0, itemsProcessed: 0 };
+    const s3 = getR2Client(config);
+    const listed = await s3.send(
+      new ListObjectsV2Command({
+        Bucket: config.bucketName,
+        Prefix: PHOTO_JOB_PREFIX,
+        MaxKeys: 100,
+      })
+    );
+    const keys = (listed.Contents || [])
+      .map((obj) => obj.Key)
+      .filter((k): k is string => Boolean(k && k.endsWith('.json')))
+      .slice(0, maxJobs);
+
+    let itemsProcessed = 0;
+    for (const key of keys) {
+      const outcome = await processPhotoJobByKey(s3, config, key, maxItemsPerJob);
+      itemsProcessed += outcome.processed;
+    }
+    return { jobsChecked: keys.length, itemsProcessed };
+  };
+
+  // Expose sweep on app locals so server.ts can schedule background polling without duplicating R2 setup
+  (app as unknown as { locals: Record<string, unknown> }).locals.runPhotoQueueSweep =
+    runGlobalPhotoQueueSweep;
+
+  // Protected cron endpoint for Vercel Cron or external cron schedulers (requires CRON_SECRET)
+  app.get('/api/cron/photo-queue', async (req: Request, res: Response) => {
+    const expectedSecret = process.env.CRON_SECRET?.trim() || '';
+    if (!expectedSecret) {
+      res.status(503).json({
+        error: 'CRON_SECRET is not configured on this server.',
+      });
+      return;
+    }
+
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const a = Buffer.from(token, 'utf8');
+    const b = Buffer.from(expectedSecret, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      res.status(401).json({ error: 'Unauthorized cron request.' });
+      return;
+    }
+
+    try {
+      const result = await runGlobalPhotoQueueSweep(10, 4);
+      res.json({ ok: true, ...result });
+    } catch {
+      res.status(500).json({ error: 'Failed to process background photo queue.' });
+    }
+  });
 
   // Return JSON 404 for unknown API paths instead of falling through to SPA HTML
   app.all('/api/*', (_req: Request, res: Response) => {

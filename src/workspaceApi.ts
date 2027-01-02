@@ -1986,3 +1986,291 @@ export async function fetchMetaPagePosts(params: {
   }
   return data;
 }
+
+export interface R2PresignImageResponse {
+  objectKey: string;
+  uploadUrl: string;
+  contentType: string;
+  expiresIn: number;
+}
+
+export async function presignR2ImageUpload(file: File): Promise<R2PresignImageResponse> {
+  const idToken = await getFreshFirebaseIdToken();
+  const rawType = file.type.trim().toLowerCase();
+  const contentType =
+    rawType === 'image/png'
+      ? 'image/png'
+      : rawType === 'image/webp'
+      ? 'image/webp'
+      : 'image/jpeg';
+
+  const res = await fetch('/api/r2/presign', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      kind: 'image',
+      fileName: file.name,
+      contentType,
+      fileSize: file.size,
+    }),
+  });
+
+  let payload: unknown = null;
+  try {
+    payload = await res.json();
+  } catch {
+    payload = null;
+  }
+
+  if (!res.ok) {
+    const errBody = payload as { error?: string } | null;
+    throw new Error(
+      errBody?.error || `Could not prepare image upload (HTTP ${res.status}).`
+    );
+  }
+
+  return payload as R2PresignImageResponse;
+}
+
+export interface ScheduleMetaPhotoResponse {
+  ok: boolean;
+  photoId: string | null;
+  postId: string | null;
+  pageId: string;
+  pageName: string;
+  scheduledPublishTime: number;
+}
+
+export async function scheduleMetaPhoto(params: {
+  fbUserId: string;
+  pageId: string;
+  sealedToken?: string;
+  objectKey: string;
+  message?: string;
+  scheduledPublishTime: number;
+}): Promise<ScheduleMetaPhotoResponse> {
+  const idToken = await getFreshFirebaseIdToken();
+  const res = await fetch('/api/meta/photos/schedule', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      fbUserId: params.fbUserId,
+      pageId: params.pageId,
+      sealedToken: params.sealedToken,
+      objectKey: params.objectKey,
+      message: params.message ?? '',
+      scheduledPublishTime: params.scheduledPublishTime,
+    }),
+  });
+
+  let payload: unknown = null;
+  try {
+    payload = await res.json();
+  } catch {
+    payload = null;
+  }
+
+  if (!res.ok) {
+    const errBody = payload as { error?: string; tokenIssue?: boolean } | null;
+    const message =
+      errBody?.error || `Could not schedule photo post (HTTP ${res.status}).`;
+    if (errBody?.tokenIssue) {
+      throw new MetaTokenError(message, true);
+    }
+    throw new Error(message);
+  }
+
+  return payload as ScheduleMetaPhotoResponse;
+}
+
+export type PhotoQueueItemStatus = 'pending' | 'scheduled' | 'error';
+export type PhotoQueueJobStatus =
+  | 'queued'
+  | 'processing'
+  | 'rate_limited'
+  | 'needs_token'
+  | 'completed'
+  | 'completed_with_errors';
+
+export interface PhotoQueueJobItem {
+  id: string;
+  fileName: string;
+  message: string;
+  scheduledPublishTime: number;
+  adjustedFrom: number | null;
+  status: PhotoQueueItemStatus;
+  attempts: number;
+  postId: string | null;
+  photoId: string | null;
+  error: string | null;
+  completedAt: number | null;
+}
+
+export interface PhotoQueueJob {
+  jobId: string;
+  pageId: string;
+  pageName: string;
+  status: PhotoQueueJobStatus;
+  createdAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+  nextAttemptAt: number;
+  rateLimitMessage: string | null;
+  totalCount: number;
+  scheduledCount: number;
+  pendingCount: number;
+  errorCount: number;
+  items: PhotoQueueJobItem[];
+}
+
+export async function enqueuePhotoScheduleJob(params: {
+  fbUserId: string;
+  pageId: string;
+  pageName: string;
+  sealedToken?: string;
+  items: Array<{
+    objectKey: string;
+    fileName: string;
+    message?: string;
+    scheduledPublishTime: number;
+  }>;
+}): Promise<{
+  job: PhotoQueueJob;
+  cronConfigured: boolean;
+  persistentKeyConfigured: boolean;
+}> {
+  const idToken = await getFreshFirebaseIdToken();
+  const res = await fetch('/api/meta/photos/enqueue', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      fbUserId: params.fbUserId,
+      pageId: params.pageId,
+      pageName: params.pageName,
+      sealedToken: params.sealedToken,
+      items: params.items.map((it) => ({
+        objectKey: it.objectKey,
+        fileName: it.fileName,
+        message: it.message ?? '',
+        scheduledPublishTime: it.scheduledPublishTime,
+      })),
+    }),
+  });
+
+  let payload: unknown = null;
+  try {
+    payload = await res.json();
+  } catch {
+    payload = null;
+  }
+
+  if (!res.ok) {
+    const errBody = payload as { error?: string; tokenIssue?: boolean } | null;
+    const msg =
+      errBody?.error || `Could not queue image batch (HTTP ${res.status}).`;
+    if (errBody?.tokenIssue) {
+      throw new MetaTokenError(msg, true);
+    }
+    throw new Error(msg);
+  }
+
+  const ok = payload as {
+    job: PhotoQueueJob;
+    cronConfigured?: boolean;
+    persistentKeyConfigured?: boolean;
+  };
+  return {
+    job: ok.job,
+    cronConfigured: Boolean(ok.cronConfigured),
+    persistentKeyConfigured: Boolean(ok.persistentKeyConfigured),
+  };
+}
+
+export async function fetchPhotoScheduleJobs(): Promise<{
+  jobs: PhotoQueueJob[];
+  cronConfigured: boolean;
+  persistentKeyConfigured: boolean;
+}> {
+  const idToken = await getFreshFirebaseIdToken();
+  const res = await fetch('/api/meta/photos/jobs', {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+    },
+  });
+  let payload: unknown = null;
+  try {
+    payload = await res.json();
+  } catch {
+    payload = null;
+  }
+  if (!res.ok) {
+    const errBody = payload as { error?: string } | null;
+    throw new Error(errBody?.error || `Could not load background jobs (HTTP ${res.status}).`);
+  }
+  const data = payload as {
+    jobs?: PhotoQueueJob[];
+    cronConfigured?: boolean;
+    persistentKeyConfigured?: boolean;
+  };
+  return {
+    jobs: Array.isArray(data.jobs) ? data.jobs : [],
+    cronConfigured: Boolean(data.cronConfigured),
+    persistentKeyConfigured: Boolean(data.persistentKeyConfigured),
+  };
+}
+
+export async function tickPhotoScheduleJob(
+  jobId: string,
+  refreshToken?: { fbUserId: string; sealedToken?: string }
+): Promise<{ job: PhotoQueueJob; processed: number; rateLimited: boolean }> {
+  const idToken = await getFreshFirebaseIdToken();
+  const res = await fetch(`/api/meta/photos/jobs/${encodeURIComponent(jobId)}/tick`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(refreshToken ?? {}),
+  });
+  let payload: unknown = null;
+  try {
+    payload = await res.json();
+  } catch {
+    payload = null;
+  }
+  if (!res.ok) {
+    const errBody = payload as { error?: string } | null;
+    throw new Error(errBody?.error || `Could not advance background job (HTTP ${res.status}).`);
+  }
+  return payload as { job: PhotoQueueJob; processed: number; rateLimited: boolean };
+}
+
+export async function deletePhotoScheduleJob(jobId: string): Promise<void> {
+  const idToken = await getFreshFirebaseIdToken();
+  const res = await fetch(`/api/meta/photos/jobs/${encodeURIComponent(jobId)}`, {
+    method: 'DELETE',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+    },
+  });
+  if (!res.ok) {
+    let payload: unknown = null;
+    try {
+      payload = await res.json();
+    } catch {
+      payload = null;
+    }
+    const errBody = payload as { error?: string } | null;
+    throw new Error(errBody?.error || `Could not remove background job (HTTP ${res.status}).`);
+  }
+}

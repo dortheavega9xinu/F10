@@ -14,6 +14,7 @@ interface PagePickerModalProps {
   sealedTokens: Map<string, string>;
   initialSelectedIds: string[];
   showApplyToAll: boolean;
+  singleSelect?: boolean;
   onClose: () => void;
   onSave: (selectedPageIds: string[], applyToAll: boolean) => void;
 }
@@ -44,6 +45,7 @@ export function PagePickerModal({
   sealedTokens,
   initialSelectedIds,
   showApplyToAll,
+  singleSelect = false,
   onClose,
   onSave,
 }: PagePickerModalProps) {
@@ -107,6 +109,10 @@ export function PagePickerModal({
   }, [pages, query, activeTag, accountById]);
 
   const togglePage = (pageId: string) => {
+    if (singleSelect) {
+      onSave([pageId], false);
+      return;
+    }
     setSelected((prev) => {
       const next = new Set(prev);
       if (next.has(pageId)) next.delete(pageId);
@@ -207,30 +213,32 @@ export function PagePickerModal({
               ))}
             </div>
           )}
-          <div className="flex items-center justify-between text-xs">
-            <span className="text-[#64748B] tabular-nums">
-              {selected.size} selected
-            </span>
-            <div className="flex items-center gap-3">
-              <button
-                type="button"
-                onClick={toggleSelectFiltered}
-                disabled={filteredPages.length === 0}
-                className="font-medium text-[#1D4ED8] hover:underline disabled:opacity-40"
-              >
-                {allFilteredSelected ? 'Unselect visible' : 'Select visible'}
-              </button>
-              {selected.size > 0 && (
+          {!singleSelect && (
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-[#64748B] tabular-nums">
+                {selected.size} selected
+              </span>
+              <div className="flex items-center gap-3">
                 <button
                   type="button"
-                  onClick={() => setSelected(new Set())}
-                  className="font-medium text-[#64748B] hover:text-[#0B1220]"
+                  onClick={toggleSelectFiltered}
+                  disabled={filteredPages.length === 0}
+                  className="font-medium text-[#1D4ED8] hover:underline disabled:opacity-40"
                 >
-                  Clear
+                  {allFilteredSelected ? 'Unselect visible' : 'Select visible'}
                 </button>
-              )}
+                {selected.size > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelected(new Set())}
+                    className="font-medium text-[#64748B] hover:text-[#0B1220]"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
             </div>
-          </div>
+          )}
         </div>
 
         {/* List */}
@@ -257,7 +265,9 @@ export function PagePickerModal({
                   }`}
                 >
                   <span
-                    className={`w-4.5 h-4.5 rounded-[5px] border flex items-center justify-center shrink-0 transition-colors ${
+                    className={`w-4.5 h-4.5 border flex items-center justify-center shrink-0 transition-colors ${
+                      singleSelect ? 'rounded-full' : 'rounded-[5px]'
+                    } ${
                       isChecked
                         ? 'bg-[#1D4ED8] border-[#1D4ED8] text-white'
                         : 'border-[#CBD5E1] bg-white'
@@ -316,13 +326,15 @@ export function PagePickerModal({
             Cancel
           </button>
 
-          <button
-            type="button"
-            onClick={() => onSave(Array.from(selected), false)}
-            className="min-h-[38px] px-4 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-xs font-semibold text-white transition-colors whitespace-nowrap"
-          >
-            Done{selected.size > 0 ? ` (${selected.size})` : ''}
-          </button>
+          {!singleSelect && (
+            <button
+              type="button"
+              onClick={() => onSave(Array.from(selected), false)}
+              className="min-h-[38px] px-4 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-xs font-semibold text-white transition-colors whitespace-nowrap"
+            >
+              Done{selected.size > 0 ? ` (${selected.size})` : ''}
+            </button>
+          )}
         </div>
       </div>
     </div>,
