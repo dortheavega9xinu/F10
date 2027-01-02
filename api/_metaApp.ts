@@ -4640,6 +4640,232 @@ export function createMetaApiApp(): express.Express {
   appLocals.runPhotoQueueSweep = runGlobalPhotoQueueSweep;
   appLocals.runReelQueueSweep = runGlobalReelQueueSweep;
 
+  // Check whether scheduled Reels have published on Facebook Graph API
+  // Also backfills scheduled_publish_time and permalink_url when missing on older records.
+  app.post(
+    '/api/meta/reels/check-statuses',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.uid as string;
+      const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+      if (rawItems.length === 0) {
+        res.json({ ok: true, updates: [] });
+        return;
+      }
+
+      type CheckedReelItem = {
+        postId: string;
+        videoId: string;
+        fbPageId: string;
+        fbUserId: string;
+        scheduledPublishTime: number | null;
+      };
+
+      const safeItems: CheckedReelItem[] = rawItems
+        .slice(0, 25)
+        .map((raw: unknown): CheckedReelItem | null => {
+          const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+          if (!obj) return null;
+          const postId =
+            typeof obj.postId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(obj.postId.trim())
+              ? obj.postId.trim()
+              : null;
+          const videoId =
+            typeof obj.videoId === 'string' && /^[0-9]{5,32}$/.test(obj.videoId.trim())
+              ? obj.videoId.trim()
+              : null;
+          const fbPageId = isValidMetaPageId(obj.fbPageId);
+          const fbUserId = isValidMetaId(obj.fbUserId);
+          const rawSched = Number(obj.scheduledPublishTime);
+          const scheduledPublishTime =
+            Number.isInteger(rawSched) && rawSched > 0 && rawSched <= 4102444800
+              ? rawSched
+              : null;
+          if (!postId || !videoId || !fbPageId || !fbUserId) return null;
+          return { postId, videoId, fbPageId, fbUserId, scheduledPublishTime };
+        })
+        .filter((it: CheckedReelItem | null): it is CheckedReelItem => it !== null);
+
+      if (safeItems.length === 0) {
+        res.json({ ok: true, updates: [] });
+        return;
+      }
+
+      // Build user token map from RAM vault + optional sealed tokens from request
+      sweepExpiredAccountTokens();
+      const userTokenByFbUser = new Map<string, string>();
+      const rawAccounts = Array.isArray(req.body?.accounts) ? req.body.accounts : [];
+      for (const rawAcc of rawAccounts.slice(0, 20)) {
+        const obj =
+          rawAcc && typeof rawAcc === 'object' ? (rawAcc as Record<string, unknown>) : null;
+        if (!obj) continue;
+        const fbUserId = isValidMetaId(obj.fbUserId);
+        if (!fbUserId) continue;
+        const cached = accountTokenVault.get(`${uid}:${fbUserId}`);
+        if (cached && cached.uid === uid) {
+          userTokenByFbUser.set(fbUserId, cached.accessToken);
+        } else {
+          const unsealed = unsealMetaToken(uid, fbUserId, obj.sealedToken);
+          if (unsealed) {
+            cacheAccountToken(uid, fbUserId, unsealed);
+            userTokenByFbUser.set(fbUserId, unsealed);
+          }
+        }
+      }
+
+      for (const it of safeItems) {
+        if (!userTokenByFbUser.has(it.fbUserId)) {
+          const cached = accountTokenVault.get(`${uid}:${it.fbUserId}`);
+          if (cached && cached.uid === uid) {
+            userTokenByFbUser.set(it.fbUserId, cached.accessToken);
+          }
+        }
+      }
+
+      // Resolve Page Access Tokens once per unique (fbUserId, fbPageId)
+      const pageTokenByKey = new Map<string, string | null>();
+      const uniquePagePairs = new Map<string, { fbUserId: string; fbPageId: string }>();
+      for (const it of safeItems) {
+        const key = `${it.fbUserId}:${it.fbPageId}`;
+        if (!uniquePagePairs.has(key) && userTokenByFbUser.has(it.fbUserId)) {
+          uniquePagePairs.set(key, { fbUserId: it.fbUserId, fbPageId: it.fbPageId });
+        }
+      }
+
+      await Promise.all(
+        Array.from(uniquePagePairs.entries()).map(async ([key, pair]) => {
+          const userToken = userTokenByFbUser.get(pair.fbUserId);
+          if (!userToken) {
+            pageTokenByKey.set(key, null);
+            return;
+          }
+          const directPageRes = await fetchGraphJson<{
+            id?: string;
+            access_token?: string;
+          }>(`/${encodeURIComponent(pair.fbPageId)}?fields=id,access_token`, userToken);
+          if (directPageRes.ok && directPageRes.data.access_token) {
+            pageTokenByKey.set(key, directPageRes.data.access_token);
+            return;
+          }
+          const mePageRes = await fetchGraphJson<{ id?: string }>('/me?fields=id', userToken);
+          if (mePageRes.ok && String(mePageRes.data.id ?? '') === pair.fbPageId) {
+            pageTokenByKey.set(key, userToken);
+            return;
+          }
+          pageTokenByKey.set(key, null);
+        })
+      );
+
+      const parseUnixSeconds = (val: unknown): number | null => {
+        if (typeof val === 'number' && Number.isFinite(val)) {
+          const sec = Math.floor(val > 1e12 ? val / 1000 : val);
+          return sec > 0 && sec <= 4102444800 ? sec : null;
+        }
+        if (typeof val === 'string' && val.trim()) {
+          if (/^\d{9,13}$/.test(val.trim())) {
+            const num = Number(val.trim());
+            const sec = Math.floor(num > 1e12 ? num / 1000 : num);
+            return sec > 0 && sec <= 4102444800 ? sec : null;
+          }
+          const parsedMs = Date.parse(val);
+          if (Number.isFinite(parsedMs)) {
+            const sec = Math.floor(parsedMs / 1000);
+            return sec > 0 && sec <= 4102444800 ? sec : null;
+          }
+        }
+        return null;
+      };
+
+      type MetaVideoCheckResponse = {
+        id?: string;
+        permalink_url?: string;
+        published?: boolean;
+        scheduled_publish_time?: number | string;
+        status?: {
+          video_status?: string;
+          publishing_phase?: {
+            status?: string;
+            publish_status?: string;
+            publish_time?: number | string;
+          };
+        };
+      };
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const updates: Array<{
+        postId: string;
+        status: 'published' | 'scheduled';
+        scheduledPublishTime?: number;
+        permalinkUrl?: string;
+      }> = [];
+
+      let cursor = 0;
+      const workerCount = Math.min(4, safeItems.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (cursor < safeItems.length) {
+            const item = safeItems[cursor++];
+            const pageToken = pageTokenByKey.get(`${item.fbUserId}:${item.fbPageId}`);
+            if (!pageToken) continue;
+
+            const infoRes = await fetchGraphJson<MetaVideoCheckResponse>(
+              `/${encodeURIComponent(item.videoId)}?fields=id,permalink_url,published,scheduled_publish_time,status`,
+              pageToken
+            );
+            if (!infoRes.ok) continue;
+
+            const d = infoRes.data;
+            const metaScheduled =
+              parseUnixSeconds(d.scheduled_publish_time) ??
+              parseUnixSeconds(d.status?.publishing_phase?.publish_time);
+            const effectiveScheduled = metaScheduled ?? item.scheduledPublishTime ?? 0;
+
+            const publishStatus = String(
+              d.status?.publishing_phase?.publish_status ?? ''
+            ).toLowerCase();
+            const publishingStatus = String(
+              d.status?.publishing_phase?.status ?? ''
+            ).toLowerCase();
+            const videoStatus = String(d.status?.video_status ?? '').toLowerCase();
+
+            let nextStatus: 'published' | 'scheduled' = 'scheduled';
+            if (d.published === true || publishStatus === 'published') {
+              nextStatus = 'published';
+            } else if (d.published === false || publishStatus === 'scheduled') {
+              nextStatus = 'scheduled';
+            } else if (
+              effectiveScheduled > 0 &&
+              effectiveScheduled <= nowSec &&
+              (publishingStatus === 'complete' || videoStatus === 'ready')
+            ) {
+              nextStatus = 'published';
+            }
+
+            const permalinkUrl = extractSafePermalink(d.permalink_url) ?? undefined;
+            const entry: {
+              postId: string;
+              status: 'published' | 'scheduled';
+              scheduledPublishTime?: number;
+              permalinkUrl?: string;
+            } = {
+              postId: item.postId,
+              status: nextStatus,
+            };
+            if (metaScheduled) {
+              entry.scheduledPublishTime = metaScheduled;
+            }
+            if (permalinkUrl) {
+              entry.permalinkUrl = permalinkUrl;
+            }
+            updates.push(entry);
+          }
+        })
+      );
+
+      res.json({ ok: true, updates });
+    }
+  );
+
   function verifyCronSecret(req: Request, res: Response): boolean {
     const expectedSecret = process.env.CRON_SECRET?.trim() || '';
     if (!expectedSecret) {

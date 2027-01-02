@@ -1172,6 +1172,7 @@ export interface ReelPost {
   caption?: string;
   fileName?: string;
   permalinkUrl?: string;
+  scheduledPublishTime?: number;
   status: ReelPostStatus;
   errorMessage?: string;
   createdAt: Timestamp | null;
@@ -1725,6 +1726,13 @@ export async function fetchReelPosts(userId: string): Promise<ReelPost[]> {
           typeof d.permalinkUrl === 'string' && d.permalinkUrl.startsWith('https://')
             ? d.permalinkUrl
             : undefined,
+        scheduledPublishTime:
+          typeof d.scheduledPublishTime === 'number' &&
+          Number.isInteger(d.scheduledPublishTime) &&
+          d.scheduledPublishTime > 0 &&
+          d.scheduledPublishTime <= 4102444800
+            ? d.scheduledPublishTime
+            : undefined,
         status:
           d.status === 'draft'
             ? 'draft'
@@ -1739,8 +1747,12 @@ export async function fetchReelPosts(userId: string): Promise<ReelPost[]> {
       };
     });
     posts.sort((a, b) => {
-      const ta = a.createdAt?.toMillis?.() ?? 0;
-      const tb = b.createdAt?.toMillis?.() ?? 0;
+      const ta = a.status === 'scheduled' && a.scheduledPublishTime
+        ? a.scheduledPublishTime * 1000
+        : a.createdAt?.toMillis?.() ?? 0;
+      const tb = b.status === 'scheduled' && b.scheduledPublishTime
+        ? b.scheduledPublishTime * 1000
+        : b.createdAt?.toMillis?.() ?? 0;
       return tb - ta;
     });
     return posts;
@@ -1760,6 +1772,7 @@ export async function recordReelPost(
     caption?: string;
     fileName?: string;
     permalinkUrl?: string | null;
+    scheduledPublishTime?: number | null;
     status: ReelPostStatus;
     errorMessage?: string;
   }
@@ -1787,6 +1800,12 @@ export async function recordReelPost(
   ) {
     payload.permalinkUrl = input.permalinkUrl.trim().slice(0, 500);
   }
+  if (typeof input.scheduledPublishTime === 'number' && Number.isFinite(input.scheduledPublishTime)) {
+    const sec = Math.floor(input.scheduledPublishTime);
+    if (sec > 0 && sec <= 4102444800) {
+      payload.scheduledPublishTime = sec;
+    }
+  }
   if (input.errorMessage?.trim()) {
     payload.errorMessage = input.errorMessage.trim().slice(0, 400);
   }
@@ -1796,6 +1815,78 @@ export async function recordReelPost(
     return id;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateReelPostStatus(
+  userId: string,
+  postId: string,
+  update: {
+    status: 'scheduled' | 'published';
+    permalinkUrl?: string | null;
+    scheduledPublishTime?: number | null;
+  }
+): Promise<void> {
+  const path = `users/${userId}/reelPosts/${postId}`;
+  const payload: Record<string, unknown> = {
+    status: update.status,
+    updatedAt: serverTimestamp(),
+  };
+  if (
+    update.permalinkUrl &&
+    update.permalinkUrl.trim().startsWith('https://')
+  ) {
+    payload.permalinkUrl = update.permalinkUrl.trim().slice(0, 500);
+  }
+  if (typeof update.scheduledPublishTime === 'number' && Number.isFinite(update.scheduledPublishTime)) {
+    const sec = Math.floor(update.scheduledPublishTime);
+    if (sec > 0 && sec <= 4102444800) {
+      payload.scheduledPublishTime = sec;
+    }
+  }
+  try {
+    await updateDoc(doc(db, path), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export interface ScheduledReelStatusUpdate {
+  postId: string;
+  status: 'published' | 'scheduled';
+  scheduledPublishTime?: number;
+  permalinkUrl?: string;
+}
+
+export async function checkScheduledReelStatuses(params: {
+  accounts: Array<{ fbUserId: string; sealedToken?: string }>;
+  items: Array<{
+    postId: string;
+    videoId: string;
+    fbPageId: string;
+    fbUserId: string;
+    scheduledPublishTime?: number;
+  }>;
+}): Promise<ScheduledReelStatusUpdate[]> {
+  if (params.items.length === 0) return [];
+  const idToken = await getFreshFirebaseIdToken();
+  const res = await fetch('/api/meta/reels/check-statuses', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      accounts: params.accounts.filter((a) => a.fbUserId),
+      items: params.items.slice(0, 25),
+    }),
+  });
+  if (!res.ok) return [];
+  try {
+    const data = (await res.json()) as { updates?: ScheduledReelStatusUpdate[] };
+    return Array.isArray(data.updates) ? data.updates : [];
+  } catch {
+    return [];
   }
 }
 

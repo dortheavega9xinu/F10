@@ -150,8 +150,8 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'ownerId', 'accountId', 'pageDocId', 'fbPageId', 'pageName',
-          'videoId', 'caption', 'fileName', 'permalinkUrl', 'status', 'errorMessage',
-          'createdAt', 'updatedAt'
+          'videoId', 'caption', 'fileName', 'permalinkUrl', 'scheduledPublishTime',
+          'status', 'errorMessage', 'createdAt', 'updatedAt'
         ])
         && data.id is string && data.id == postId && isValidId(data.id)
         && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
@@ -163,6 +163,7 @@ service cloud.firestore {
         && (!('caption' in data) || (data.caption is string && data.caption.size() <= 2200))
         && (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 200))
         && (!('permalinkUrl' in data) || (data.permalinkUrl is string && data.permalinkUrl.size() <= 500 && data.permalinkUrl.matches('^https://.*')))
+        && (!('scheduledPublishTime' in data) || (data.scheduledPublishTime is int && data.scheduledPublishTime > 0 && data.scheduledPublishTime <= 4102444800))
         && data.status is string && data.status in ['published', 'scheduled', 'draft', 'failed']
         && (!('errorMessage' in data) || (data.errorMessage is string && data.errorMessage.size() <= 400))
         && data.createdAt is timestamp
@@ -315,7 +316,23 @@ service cloud.firestore {
           && isValidReelPost(incoming(), userId, postId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if false;
+        allow update: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(postId)
+          && request.auth.uid == userId
+          && existing().ownerId == request.auth.uid
+          && existing().status == 'scheduled'
+          && isValidReelPost(incoming(), userId, postId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().accountId == existing().accountId
+          && incoming().pageDocId == existing().pageDocId
+          && incoming().fbPageId == existing().fbPageId
+          && incoming().pageName == existing().pageName
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().status in ['scheduled', 'published']
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'permalinkUrl', 'scheduledPublishTime', 'updatedAt']);
         allow delete: if isSignedIn() && isValidId(userId) && isValidId(postId) && request.auth.uid == userId;
       }
     }

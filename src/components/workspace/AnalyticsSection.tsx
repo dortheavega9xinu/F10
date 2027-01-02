@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, type FormEvent } from 'react';
+import { useState, useMemo, useEffect, useRef, type FormEvent } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -23,12 +23,14 @@ import { CustomSelect, type SelectDotTone } from '../ui/CustomSelect';
 import { PageAvatar } from '../ui/PageAvatar';
 import { PagePostsPanel } from './PagePostsPanel';
 import {
+  checkScheduledReelStatuses,
   fetchReelPosts,
   MetaTokenError,
   saveSyncedMetaAccount,
   syncSavedMetaAccount,
   updateFbAccountStatus,
   updateFbPage,
+  updateReelPostStatus,
   type FbAccount,
   type FbPage,
   type FbPageStatus,
@@ -74,6 +76,20 @@ function formatRelativeTime(ts: { toDate: () => Date } | null | undefined): stri
   if (!ts) return 'Just now';
   try {
     return ts.toDate().toLocaleString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+  } catch {
+    return '—';
+  }
+}
+
+function formatUnixTime(unixSec: number): string {
+  try {
+    return new Date(unixSec * 1000).toLocaleString('en-US', {
       month: 'short',
       day: 'numeric',
       hour: '2-digit',
@@ -156,6 +172,9 @@ export function AnalyticsSection({
   // Real F10 publishing activity logs
   const [reelPosts, setReelPosts] = useState<ReelPost[]>([]);
   const [loadingPosts, setLoadingPosts] = useState(false);
+  const [checkingScheduled, setCheckingScheduled] = useState(false);
+  const checkedSchedSigRef = useRef<string>('');
+  const lastSchedCheckRef = useRef<number>(0);
 
   // Edit Page Metrics Modal
   const [editingPage, setEditingPage] = useState<FbPage | null>(null);
@@ -193,6 +212,132 @@ export function AnalyticsSection({
     () => new Map(accounts.map((a) => [a.id, a])),
     [accounts]
   );
+
+  const syncScheduledReelStatuses = async (rows: ReelPost[], force = false) => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const candidates = rows.filter(
+      (r) =>
+        r.status === 'scheduled' &&
+        Boolean(r.videoId) &&
+        Boolean(r.fbPageId) &&
+        (force || !r.scheduledPublishTime || r.scheduledPublishTime <= nowSec + 120)
+    );
+    if (candidates.length === 0) return;
+
+    const accountsPayload: Array<{ fbUserId: string; sealedToken?: string }> = [];
+    const seenFbUsers = new Set<string>();
+    const itemsPayload: Array<{
+      postId: string;
+      videoId: string;
+      fbPageId: string;
+      fbUserId: string;
+      scheduledPublishTime?: number;
+    }> = [];
+
+    for (const row of candidates.slice(0, 25)) {
+      const acc = accountNameById.get(row.accountId);
+      const fbUserId = acc?.fbUserId;
+      if (!fbUserId || !row.videoId) continue;
+      if (!seenFbUsers.has(fbUserId)) {
+        seenFbUsers.add(fbUserId);
+        const sealed = sealedTokens.get(fbUserId);
+        accountsPayload.push(sealed ? { fbUserId, sealedToken: sealed } : { fbUserId });
+      }
+      itemsPayload.push({
+        postId: row.id,
+        videoId: row.videoId,
+        fbPageId: row.fbPageId,
+        fbUserId,
+        ...(row.scheduledPublishTime ? { scheduledPublishTime: row.scheduledPublishTime } : {}),
+      });
+    }
+
+    if (itemsPayload.length === 0) return;
+
+    const signature = itemsPayload
+      .map((it) => `${it.postId}:${it.scheduledPublishTime ?? 'none'}`)
+      .sort()
+      .join('|');
+    if (
+      !force &&
+      checkedSchedSigRef.current === signature &&
+      Date.now() - lastSchedCheckRef.current < 60_000
+    ) {
+      return;
+    }
+
+    checkedSchedSigRef.current = signature;
+    lastSchedCheckRef.current = Date.now();
+    if (force) setCheckingScheduled(true);
+
+    try {
+      const updates = await checkScheduledReelStatuses({
+        accounts: accountsPayload,
+        items: itemsPayload,
+      });
+      if (updates.length === 0) return;
+
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      const patchMap = new Map<
+        string,
+        { status: 'scheduled' | 'published'; scheduledPublishTime?: number; permalinkUrl?: string }
+      >();
+      let publishedCount = 0;
+
+      for (const u of updates) {
+        const current = byId.get(u.postId);
+        if (!current) continue;
+        const statusChanged = u.status === 'published' && current.status === 'scheduled';
+        const schedChanged =
+          Boolean(u.scheduledPublishTime) &&
+          u.scheduledPublishTime !== current.scheduledPublishTime;
+        const linkChanged =
+          Boolean(u.permalinkUrl) && u.permalinkUrl !== current.permalinkUrl;
+        if (!statusChanged && !schedChanged && !linkChanged) continue;
+
+        if (statusChanged) publishedCount += 1;
+        const nextScheduled = u.scheduledPublishTime ?? current.scheduledPublishTime;
+        const nextLink = u.permalinkUrl ?? current.permalinkUrl;
+
+        patchMap.set(u.postId, {
+          status: u.status,
+          ...(nextScheduled ? { scheduledPublishTime: nextScheduled } : {}),
+          ...(nextLink ? { permalinkUrl: nextLink } : {}),
+        });
+
+        await updateReelPostStatus(userId, u.postId, {
+          status: u.status,
+          ...(nextScheduled ? { scheduledPublishTime: nextScheduled } : {}),
+          ...(nextLink ? { permalinkUrl: nextLink } : {}),
+        }).catch(() => {});
+      }
+
+      if (patchMap.size > 0) {
+        setReelPosts((prev) =>
+          prev.map((item) => {
+            const p = patchMap.get(item.id);
+            return p ? { ...item, ...p } : item;
+          })
+        );
+        if (publishedCount > 0) {
+          onNotify?.(
+            `${publishedCount} scheduled Reel${publishedCount === 1 ? ' is' : 's are'} now Published on Facebook.`
+          );
+        }
+      }
+    } catch {
+      // Non-fatal
+    } finally {
+      if (force) setCheckingScheduled(false);
+    }
+  };
+
+  useEffect(() => {
+    if (loadingPosts || accounts.length === 0) return;
+    if (!reelPosts.some((r) => r.status === 'scheduled' && Boolean(r.videoId))) return;
+    void syncScheduledReelStatuses(reelPosts, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reelPosts, loadingPosts, accounts.length, sealedTokens]);
 
   const pageById = useMemo(() => new Map(pages.map((p) => [p.id, p])), [pages]);
 
@@ -854,11 +999,28 @@ export function AnalyticsSection({
                   Recent Reel uploads tracked directly inside F10 (up to 30 latest logs)
                 </p>
               </div>
-              {postStats.successRate !== null && (
-                <span className="text-xs font-mono font-semibold text-[#15803D] bg-[#F0FDF4] border border-[#15803D]/20 px-2.5 py-1 rounded-md self-start sm:self-auto tabular-nums">
-                  {postStats.successRate}% success rate
-                </span>
-              )}
+              <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+                {scopedPosts.some((p) => p.status === 'scheduled' && Boolean(p.videoId)) && (
+                  <button
+                    type="button"
+                    disabled={checkingScheduled}
+                    onClick={() => void syncScheduledReelStatuses(reelPosts, true)}
+                    className="min-h-[28px] px-2.5 rounded-md border border-[#E2E8F0] bg-white hover:bg-[#F7F9FC] text-[11px] font-medium text-[#0B1220] inline-flex items-center gap-1 disabled:opacity-50"
+                  >
+                    {checkingScheduled ? (
+                      <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                    )}
+                    <span>Check status</span>
+                  </button>
+                )}
+                {postStats.successRate !== null && (
+                  <span className="text-xs font-mono font-semibold text-[#15803D] bg-[#F0FDF4] border border-[#15803D]/20 px-2.5 py-1 rounded-md tabular-nums">
+                    {postStats.successRate}% success rate
+                  </span>
+                )}
+              </div>
             </div>
 
             {loadingPosts ? (
@@ -877,14 +1039,20 @@ export function AnalyticsSection({
               </div>
             ) : (
               <div>
-                <div className="grid grid-cols-3 divide-x divide-[#E2E8F0] border-b border-[#E2E8F0] bg-[#FAFBFD]">
-                  <div className="px-4 py-3 text-center sm:text-left sm:px-5">
+                <div className="grid grid-cols-2 sm:grid-cols-4 border-b border-[#E2E8F0] bg-[#FAFBFD]">
+                  <div className="px-4 py-3 text-center sm:text-left sm:px-5 border-b sm:border-b-0 border-r border-[#E2E8F0]">
                     <p className="text-[11px] text-[#64748B]">Published</p>
                     <p className="font-mono text-lg font-semibold text-[#15803D] tabular-nums">
                       {postStats.published}
                     </p>
                   </div>
-                  <div className="px-4 py-3 text-center sm:text-left sm:px-5">
+                  <div className="px-4 py-3 text-center sm:text-left sm:px-5 border-b sm:border-b-0 sm:border-r border-[#E2E8F0]">
+                    <p className="text-[11px] text-[#64748B]">Scheduled</p>
+                    <p className="font-mono text-lg font-semibold text-[#1D4ED8] tabular-nums">
+                      {postStats.scheduled}
+                    </p>
+                  </div>
+                  <div className="px-4 py-3 text-center sm:text-left sm:px-5 border-r border-[#E2E8F0]">
                     <p className="text-[11px] text-[#64748B]">Drafts</p>
                     <p className="font-mono text-lg font-semibold text-[#B45309] tabular-nums">
                       {postStats.draft}
@@ -901,6 +1069,12 @@ export function AnalyticsSection({
                 <ul className="divide-y divide-[#E2E8F0]">
                   {scopedPosts.slice(0, 6).map((post) => {
                     const matchedPage = pageById.get(post.pageDocId);
+                    const timeLabel =
+                      post.status === 'scheduled' && post.scheduledPublishTime
+                        ? `Scheduled: ${formatUnixTime(post.scheduledPublishTime)}`
+                        : post.status === 'published' && post.scheduledPublishTime
+                        ? `Published: ${formatUnixTime(post.scheduledPublishTime)}`
+                        : formatRelativeTime(post.createdAt);
                     return (
                       <li
                         key={post.id}
@@ -919,12 +1093,27 @@ export function AnalyticsSection({
                             <p className="text-[11px] text-[#64748B] truncate">
                               {post.caption || post.fileName || 'Reel upload'}
                             </p>
+                            <p
+                              className={`sm:hidden text-[10px] font-mono tabular-nums mt-0.5 ${
+                                post.status === 'scheduled' && post.scheduledPublishTime
+                                  ? 'text-[#1D4ED8] font-medium'
+                                  : 'text-[#64748B]'
+                              }`}
+                            >
+                              {timeLabel}
+                            </p>
                           </div>
                         </div>
 
                         <div className="flex items-center gap-3 shrink-0">
-                          <span className="hidden sm:inline font-mono text-[11px] text-[#64748B] tabular-nums">
-                            {formatRelativeTime(post.createdAt)}
+                          <span
+                            className={`hidden sm:inline font-mono text-[11px] tabular-nums ${
+                              post.status === 'scheduled' && post.scheduledPublishTime
+                                ? 'text-[#1D4ED8] font-medium'
+                                : 'text-[#64748B]'
+                            }`}
+                          >
+                            {timeLabel}
                           </span>
                           {post.status === 'published' ? (
                             <span className="inline-flex items-center gap-1 font-medium text-[#15803D]">

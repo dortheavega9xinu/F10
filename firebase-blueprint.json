@@ -156,7 +156,7 @@
     },
     "ReelPost": {
       "title": "ReelPost",
-      "description": "Metadata record of a Reel upload attempt (published, draft, or failed) owned by an F10 user.",
+      "description": "Metadata record of a Reel upload attempt (published, scheduled, draft, or failed) owned by an F10 user.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -169,6 +169,10 @@
         "caption": { "type": "string", "maxLength": 2200 },
         "fileName": { "type": "string", "maxLength": 200 },
         "permalinkUrl": { "type": "string", "maxLength": 500 },
+        "scheduledPublishTime": {
+          "type": "integer",
+          "description": "Actual scheduled publish Unix timestamp in seconds for scheduled Reels."
+        },
         "status": { "type": "string", "enum": ["published", "scheduled", "draft", "failed"] },
         "errorMessage": { "type": "string", "maxLength": 400 },
         "createdAt": { "type": "string", "format": "date-time" },
