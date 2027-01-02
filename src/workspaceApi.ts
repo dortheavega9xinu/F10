@@ -1159,7 +1159,7 @@ export async function removeFbPage(userId: string, pageId: string): Promise<void
   }
 }
 
-export type ReelPostStatus = 'published' | 'draft' | 'failed';
+export type ReelPostStatus = 'published' | 'scheduled' | 'draft' | 'failed';
 
 export interface ReelPost {
   id: string;
@@ -1626,13 +1626,16 @@ export async function publishReelFromR2Url(params: {
   accessToken?: string;
   objectKey: string;
   description: string;
-  videoState: 'PUBLISHED' | 'DRAFT';
+  videoState: 'PUBLISHED' | 'DRAFT' | 'SCHEDULED';
+  scheduledPublishTime?: number;
 }): Promise<{
   ok: true;
   videoId: string;
   pageId: string;
   pageName: string;
-  videoState: 'PUBLISHED' | 'DRAFT';
+  videoState: 'PUBLISHED' | 'DRAFT' | 'SCHEDULED';
+  scheduledPublishTime?: number | null;
+  scheduledAdjustedFrom?: number | null;
   objectKey: string;
   permalinkUrl: string | null;
   sealedToken?: string | null;
@@ -1640,12 +1643,15 @@ export async function publishReelFromR2Url(params: {
   success: boolean;
 }> {
   const idToken = await getFreshFirebaseIdToken();
-  const body: Record<string, string> = {
+  const body: Record<string, string | number> = {
     pageId: params.pageId.trim(),
     objectKey: params.objectKey,
     description: params.description.trim().slice(0, 2200),
     videoState: params.videoState,
   };
+  if (params.videoState === 'SCHEDULED' && params.scheduledPublishTime) {
+    body.scheduledPublishTime = params.scheduledPublishTime;
+  }
   if (params.fbUserId?.trim()) body.fbUserId = params.fbUserId.trim();
   if (params.sealedToken?.trim()) body.sealedToken = params.sealedToken.trim();
   if (params.accessToken?.trim()) body.accessToken = params.accessToken.trim();
@@ -1683,7 +1689,9 @@ export async function publishReelFromR2Url(params: {
     videoId: string;
     pageId: string;
     pageName: string;
-    videoState: 'PUBLISHED' | 'DRAFT';
+    videoState: 'PUBLISHED' | 'DRAFT' | 'SCHEDULED';
+    scheduledPublishTime?: number | null;
+    scheduledAdjustedFrom?: number | null;
     objectKey: string;
     permalinkUrl: string | null;
     sealedToken?: string | null;

@@ -163,7 +163,7 @@ service cloud.firestore {
         && (!('caption' in data) || (data.caption is string && data.caption.size() <= 2200))
         && (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 200))
         && (!('permalinkUrl' in data) || (data.permalinkUrl is string && data.permalinkUrl.size() <= 500 && data.permalinkUrl.matches('^https://.*')))
-        && data.status is string && data.status in ['published', 'draft', 'failed']
+        && data.status is string && data.status in ['published', 'scheduled', 'draft', 'failed']
         && (!('errorMessage' in data) || (data.errorMessage is string && data.errorMessage.size() <= 400))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;

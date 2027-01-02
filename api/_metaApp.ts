@@ -1552,7 +1552,36 @@ export function createMetaApiApp(): express.Express {
 
       const rawCaption = typeof req.body?.description === 'string' ? req.body.description : '';
       const description = rawCaption.trim().slice(0, 2200);
-      const videoState = req.body?.videoState === 'DRAFT' ? 'DRAFT' : 'PUBLISHED';
+      const videoState =
+        req.body?.videoState === 'DRAFT'
+          ? 'DRAFT'
+          : req.body?.videoState === 'SCHEDULED'
+          ? 'SCHEDULED'
+          : 'PUBLISHED';
+
+      let scheduledPublishTime: number | undefined;
+      let scheduledAdjustedFrom: number | undefined;
+      if (videoState === 'SCHEDULED') {
+        const rawScheduled = Number(req.body?.scheduledPublishTime);
+        if (!Number.isInteger(rawScheduled) || rawScheduled <= 0) {
+          res.status(400).json({ error: 'Invalid scheduled publish time for Reel.' });
+          return;
+        }
+        const nowSec = Math.floor(Date.now() / 1000);
+        const minSec = nowSec + 10 * 60;
+        const maxSec = nowSec + 29 * 24 * 60 * 60;
+        scheduledPublishTime = rawScheduled;
+        if (scheduledPublishTime < minSec) {
+          scheduledAdjustedFrom = scheduledPublishTime;
+          scheduledPublishTime = nowSec + 60 * 60; // Move past / <10m posts to +1 hr
+        }
+        if (scheduledPublishTime > maxSec) {
+          res.status(400).json({
+            error: 'Reel scheduled time exceeds Facebook’s 29-day API scheduling limit.',
+          });
+          return;
+        }
+      }
 
       const finishRes = await postGraphForm<{
         success?: boolean;
@@ -1562,6 +1591,9 @@ export function createMetaApiApp(): express.Express {
         upload_phase: 'finish',
         video_id: session.videoId,
         video_state: videoState,
+        ...(scheduledPublishTime !== undefined
+          ? { scheduled_publish_time: String(scheduledPublishTime) }
+          : {}),
         ...(description ? { description } : {}),
       });
 
@@ -1591,6 +1623,8 @@ export function createMetaApiApp(): express.Express {
         pageId: session.pageId,
         pageName: session.pageName,
         videoState,
+        scheduledPublishTime: scheduledPublishTime ?? null,
+        scheduledAdjustedFrom: scheduledAdjustedFrom ?? null,
         permalinkUrl: permalinkUrl ?? null,
         success: Boolean(finishRes.data.success ?? true),
       };
@@ -1949,10 +1983,45 @@ export function createMetaApiApp(): express.Express {
         return;
       }
 
-      // Step 3: Finish & publish (or save as draft)
+      // Step 3: Finish & publish (or save as draft / schedule)
       const rawCaption = typeof req.body?.description === 'string' ? req.body.description : '';
       const description = rawCaption.trim().slice(0, 2200);
-      const videoState = req.body?.videoState === 'DRAFT' ? 'DRAFT' : 'PUBLISHED';
+      const videoState =
+        req.body?.videoState === 'DRAFT'
+          ? 'DRAFT'
+          : req.body?.videoState === 'SCHEDULED'
+          ? 'SCHEDULED'
+          : 'PUBLISHED';
+
+      let scheduledPublishTime: number | undefined;
+      let scheduledAdjustedFrom: number | undefined;
+      if (videoState === 'SCHEDULED') {
+        const rawScheduled = Number(req.body?.scheduledPublishTime);
+        if (!Number.isInteger(rawScheduled) || rawScheduled <= 0) {
+          res.status(400).json({
+            step: 'finish',
+            videoId,
+            error: 'Invalid scheduled publish time for Reel.',
+          });
+          return;
+        }
+        const nowSec = Math.floor(Date.now() / 1000);
+        const minSec = nowSec + 10 * 60;
+        const maxSec = nowSec + 29 * 24 * 60 * 60;
+        scheduledPublishTime = rawScheduled;
+        if (scheduledPublishTime < minSec) {
+          scheduledAdjustedFrom = scheduledPublishTime;
+          scheduledPublishTime = nowSec + 60 * 60; // Move past / <10m posts to +1 hr
+        }
+        if (scheduledPublishTime > maxSec) {
+          res.status(400).json({
+            step: 'finish',
+            videoId,
+            error: 'Reel scheduled time exceeds Facebook’s 29-day API scheduling limit.',
+          });
+          return;
+        }
+      }
 
       const finishRes = await postGraphForm<{
         success?: boolean;
@@ -1962,6 +2031,9 @@ export function createMetaApiApp(): express.Express {
         upload_phase: 'finish',
         video_id: videoId,
         video_state: videoState,
+        ...(scheduledPublishTime !== undefined
+          ? { scheduled_publish_time: String(scheduledPublishTime) }
+          : {}),
         ...(description ? { description } : {}),
       });
 
@@ -1993,6 +2065,8 @@ export function createMetaApiApp(): express.Express {
         pageId,
         pageName,
         videoState,
+        scheduledPublishTime: scheduledPublishTime ?? null,
+        scheduledAdjustedFrom: scheduledAdjustedFrom ?? null,
         objectKey,
         permalinkUrl: permalinkUrl ?? null,
         sealedToken: updatedSealedToken,

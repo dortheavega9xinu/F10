@@ -169,7 +169,7 @@
         "caption": { "type": "string", "maxLength": 2200 },
         "fileName": { "type": "string", "maxLength": 200 },
         "permalinkUrl": { "type": "string", "maxLength": 500 },
-        "status": { "type": "string", "enum": ["published", "draft", "failed"] },
+        "status": { "type": "string", "enum": ["published", "scheduled", "draft", "failed"] },
         "errorMessage": { "type": "string", "maxLength": 400 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

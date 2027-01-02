@@ -9,6 +9,7 @@ import {
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
+  CalendarClock,
   CheckCircle2,
   ChevronDown,
   Clock,
@@ -32,6 +33,7 @@ import {
 import { PagePickerModal } from './PagePickerModal';
 import { PageAvatar } from '../ui/PageAvatar';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
+import { CustomSelect } from '../ui/CustomSelect';
 import {
   deleteR2Object,
   deleteReelPost,
@@ -61,7 +63,7 @@ interface PostSectionProps {
   onNotify: (msg: string) => void;
 }
 
-type PublishMode = 'PUBLISHED' | 'DRAFT';
+type PublishMode = 'PUBLISHED' | 'DRAFT' | 'SCHEDULED';
 type ItemUploadState = 'queued' | 'uploading' | 'ready' | 'error';
 
 interface PagePublishResult {
@@ -101,6 +103,7 @@ interface RawPublishJob {
   fileName: string;
   caption: string;
   videoState: PublishMode;
+  scheduledPublishTime?: number;
 }
 
 interface ScheduledPostJob extends RawPublishJob {
@@ -116,6 +119,112 @@ const MAX_FILE_BYTES = 1024 * 1024 * 1024; // 1 GB direct Cloudflare R2 limit
 const NUMERIC_ID_RE = /^\d{5,32}$/;
 const MAX_CONCURRENT_R2_UPLOADS = 2;
 const SPAM_SHIELD_WINDOW_MS = 10 * 60 * 1000; // Mandatory 10-minute randomized spread
+const REEL_MIN_SCHEDULE_LEAD_MS = 10 * 60 * 1000; // Strict 10-minute minimum lead time
+const REEL_MAX_SCHEDULE_AHEAD_MS = 29 * 24 * 60 * 60 * 1000; // Meta 29-day API cap
+
+const DEFAULT_REEL_TIME_PRESETS: Record<number, string[]> = {
+  1: ['10:00'],
+  2: ['10:00', '19:00'],
+  3: ['09:00', '14:00', '20:00'],
+  4: ['08:30', '12:30', '16:30', '20:30'],
+  5: ['08:00', '11:00', '14:00', '17:00', '20:30'],
+  6: ['08:00', '10:30', '13:00', '15:30', '18:00', '21:00'],
+  7: ['07:30', '10:00', '12:30', '15:00', '17:30', '19:30', '21:30'],
+  8: ['07:00', '09:00', '11:00', '13:00', '15:00', '17:30', '19:30', '21:30'],
+  9: ['07:00', '08:45', '10:30', '12:15', '14:00', '16:00', '18:00', '19:45', '21:30'],
+  10: ['07:00', '08:30', '10:00', '11:30', '13:00', '14:30', '16:00', '18:00', '19:30', '21:30'],
+  11: ['06:30', '08:00', '09:30', '11:00', '12:30', '14:00', '15:30', '17:00', '18:30', '20:00', '21:30'],
+  12: ['06:30', '07:45', '09:00', '10:30', '12:00', '13:30', '15:00', '16:30', '18:00', '19:15', '20:30', '21:45'],
+};
+
+function getTodayDateString(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function formatScheduleSlot(unixSec: number): string {
+  return new Date(unixSec * 1000).toLocaleString('en-US', {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
+
+function buildReelScheduleTimestamps(params: {
+  count: number;
+  startDate: string;
+  timeSlots: string[];
+  nowMs: number;
+}): {
+  timestamps: number[];
+  movedToOneHour: number;
+  movedFlags: boolean[];
+  overflowCount: number;
+} {
+  const { count, startDate, timeSlots, nowMs } = params;
+  if (count <= 0) {
+    return { timestamps: [], movedToOneHour: 0, movedFlags: [], overflowCount: 0 };
+  }
+  const parsedDate = startDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!parsedDate) {
+    return { timestamps: [], movedToOneHour: 0, movedFlags: [], overflowCount: 0 };
+  }
+  const year = Number(parsedDate[1]);
+  const month = Number(parsedDate[2]) - 1;
+  const day = Number(parsedDate[3]);
+
+  const sortedMinutes = timeSlots
+    .map((slot) => {
+      const m = slot.match(/^(\d{1,2}):(\d{2})$/);
+      if (!m) return null;
+      return {
+        hh: Math.max(0, Math.min(23, Number(m[1]))),
+        mm: Math.max(0, Math.min(59, Number(m[2]))),
+        total: Number(m[1]) * 60 + Number(m[2]),
+      };
+    })
+    .filter((x): x is { hh: number; mm: number; total: number } => x !== null)
+    .sort((a, b) => a.total - b.total);
+
+  if (sortedMinutes.length === 0) {
+    return { timestamps: [], movedToOneHour: 0, movedFlags: [], overflowCount: 0 };
+  }
+
+  const minAllowedMs = nowMs + REEL_MIN_SCHEDULE_LEAD_MS;
+  const oneHourLaterMs = nowMs + 60 * 60 * 1000;
+  const maxAllowedMs = nowMs + REEL_MAX_SCHEDULE_AHEAD_MS;
+  const timestamps: number[] = [];
+  const movedFlags: boolean[] = [];
+  let movedToOneHour = 0;
+  let dayOffset = 0;
+
+  while (timestamps.length < count && dayOffset < 60) {
+    for (const slot of sortedMinutes) {
+      if (timestamps.length >= count) break;
+      const candidate = new Date(year, month, day + dayOffset, slot.hh, slot.mm, 0, 0);
+      const ms = candidate.getTime();
+      if (ms < minAllowedMs) {
+        const adjustedMs = oneHourLaterMs + movedToOneHour * 5 * 60 * 1000;
+        timestamps.push(Math.floor(adjustedMs / 1000));
+        movedFlags.push(true);
+        movedToOneHour += 1;
+        continue;
+      }
+      timestamps.push(Math.floor(ms / 1000));
+      movedFlags.push(false);
+    }
+    dayOffset += 1;
+  }
+
+  const overflowCount = timestamps.filter((ts) => ts * 1000 > maxAllowedMs).length;
+  return { timestamps, movedToOneHour, movedFlags, overflowCount };
+}
 
 function makeQueueId(prefix = 'q'): string {
   const bytes = new Uint8Array(5);
@@ -255,6 +364,14 @@ function PostStatusLabel({ status }: { status: ReelPostStatus }) {
       </span>
     );
   }
+  if (status === 'scheduled') {
+    return (
+      <span className="inline-flex items-center gap-1 text-xs font-medium text-[#1D4ED8]">
+        <CalendarClock className="w-3.5 h-3.5" aria-hidden="true" />
+        <span>Scheduled</span>
+      </span>
+    );
+  }
   if (status === 'draft') {
     return (
       <span className="inline-flex items-center gap-1 text-xs font-medium text-[#B45309]">
@@ -307,6 +424,13 @@ export function PostSection({
   const [dropError, setDropError] = useState('');
   const [publishMode, setPublishMode] = useState<PublishMode>('PUBLISHED');
   const [batchActive, setBatchActive] = useState(false);
+
+  // Reel schedule planner state (no zip / csv / txt on Reels)
+  const [scheduleStartDate, setScheduleStartDate] = useState<string>(() => getTodayDateString());
+  const [schedulePostsPerDay, setSchedulePostsPerDay] = useState<number>(3);
+  const [scheduleTimeSlots, setScheduleTimeSlots] = useState<string[]>(
+    () => DEFAULT_REEL_TIME_PRESETS[3]
+  );
 
   // Always-on Spam Shield queue state & refs
   const [scheduledJobs, setScheduledJobs] = useState<ScheduledPostJob[]>([]);
@@ -692,6 +816,9 @@ export function PostSection({
         objectKey: job.objectKey,
         description: job.caption,
         videoState: job.videoState,
+        ...(job.videoState === 'SCHEDULED' && job.scheduledPublishTime
+          ? { scheduledPublishTime: job.scheduledPublishTime }
+          : {}),
       });
 
       if (freshOverride && res.sealedToken && parentAccount && parentFbUserId) {
@@ -707,7 +834,12 @@ export function PostSection({
         void onReload();
       }
 
-      const status: ReelPostStatus = job.videoState === 'DRAFT' ? 'draft' : 'published';
+      const status: ReelPostStatus =
+        job.videoState === 'DRAFT'
+          ? 'draft'
+          : job.videoState === 'SCHEDULED'
+          ? 'scheduled'
+          : 'published';
       const resolvedPageName = res.pageName || job.pageName;
 
       upsertItemResult(job.itemId, {
@@ -919,7 +1051,49 @@ export function PostSection({
     updateScheduledJobs(() => []);
   };
 
-  const buildJobsForItem = (item: QueuedVideoItem, onlyFailed = false): RawPublishJob[] => {
+  const reelSchedulePlan = useMemo(
+    () =>
+      buildReelScheduleTimestamps({
+        count: publishMode === 'SCHEDULED' ? queue.length : 0,
+        startDate: scheduleStartDate,
+        timeSlots: scheduleTimeSlots,
+        nowMs: nowTick,
+      }),
+    [publishMode, queue.length, scheduleStartDate, scheduleTimeSlots, nowTick]
+  );
+
+  const plannedReelTimeById = useMemo(() => {
+    const map = new Map<string, { unix: number; moved: boolean }>();
+    if (publishMode !== 'SCHEDULED') return map;
+    queue.forEach((item, idx) => {
+      const ts = reelSchedulePlan.timestamps[idx];
+      if (ts !== undefined) {
+        map.set(item.id, { unix: ts, moved: Boolean(reelSchedulePlan.movedFlags[idx]) });
+      }
+    });
+    return map;
+  }, [publishMode, queue, reelSchedulePlan.timestamps, reelSchedulePlan.movedFlags]);
+
+  const handleSchedulePostsPerDayChange = (nextCount: number) => {
+    const clamped = Math.max(1, Math.min(12, nextCount));
+    setSchedulePostsPerDay(clamped);
+    setScheduleTimeSlots((prev) => {
+      if (prev.length === clamped) return prev;
+      if (prev.length > clamped) return prev.slice(0, clamped);
+      const preset = DEFAULT_REEL_TIME_PRESETS[clamped] ?? [];
+      const next = [...prev];
+      for (let i = prev.length; i < clamped; i++) {
+        next.push(preset[i] ?? '12:00');
+      }
+      return next;
+    });
+  };
+
+  const buildJobsForItem = (
+    item: QueuedVideoItem,
+    onlyFailed = false,
+    scheduledPublishTime?: number
+  ): RawPublishJob[] => {
     if (!item.objectKey || item.uploadState !== 'ready' || item.selectedPageIds.length === 0) {
       return [];
     }
@@ -945,6 +1119,9 @@ export function PostSection({
         fileName: item.file.name,
         caption: item.caption,
         videoState: publishMode,
+        ...(publishMode === 'SCHEDULED' && scheduledPublishTime
+          ? { scheduledPublishTime }
+          : {}),
       });
     }
     return jobs;
@@ -952,17 +1129,40 @@ export function PostSection({
 
   const handlePublishSingleItem = (item: QueuedVideoItem, onlyFailed = false) => {
     if (batchRunningRef.current) return;
-    const jobs = buildJobsForItem(item, onlyFailed);
+    const planned = plannedReelTimeById.get(item.id)?.unix;
+    const jobs = buildJobsForItem(item, onlyFailed, planned);
     if (jobs.length === 0) return;
     startSpamShieldBatch(jobs);
   };
 
   const handlePublishAll = () => {
     if (batchRunningRef.current) return;
-    const allJobs: RawPublishJob[] = [];
-    for (const item of queueRef.current) {
-      allJobs.push(...buildJobsForItem(item, false));
+    if (publishMode === 'SCHEDULED' && reelSchedulePlan.overflowCount > 0) {
+      onNotify(
+        `${reelSchedulePlan.overflowCount} Reel(s) exceed Facebook’s 29-day scheduling limit.`
+      );
+      return;
     }
+    const freshPlan =
+      publishMode === 'SCHEDULED'
+        ? buildReelScheduleTimestamps({
+            count: queueRef.current.length,
+            startDate: scheduleStartDate,
+            timeSlots: scheduleTimeSlots,
+            nowMs: Date.now(),
+          })
+        : null;
+    if (freshPlan && freshPlan.overflowCount > 0) {
+      onNotify(
+        `${freshPlan.overflowCount} Reel(s) exceed Facebook’s 29-day scheduling limit.`
+      );
+      return;
+    }
+
+    const allJobs: RawPublishJob[] = [];
+    queueRef.current.forEach((item, idx) => {
+      allJobs.push(...buildJobsForItem(item, false, freshPlan?.timestamps[idx]));
+    });
     if (allJobs.length === 0) return;
     startSpamShieldBatch(allJobs);
   };
@@ -1406,6 +1606,125 @@ export function PostSection({
             </div>
           )}
 
+          {/* Reel Schedule Planner (shown only when Schedule mode is selected; no ZIP/CSV/TXT) */}
+          {publishMode === 'SCHEDULED' && (
+            <div className="rounded-xl border border-[#BFDBFE] bg-white p-4 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-[#0B1220] inline-flex items-center gap-1.5">
+                    <CalendarClock className="w-4 h-4 text-[#1D4ED8]" aria-hidden="true" />
+                    <span>Reel Schedule Planner</span>
+                  </h3>
+                  <p className="text-xs text-[#64748B] mt-0.5">
+                    Min 10 min lead time · past / under-10m slots move to +1 hour · Facebook allows up to 30 Reels/day/Page.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={isAnyPublishing}
+                  onClick={() =>
+                    setScheduleTimeSlots(DEFAULT_REEL_TIME_PRESETS[schedulePostsPerDay] ?? ['10:00'])
+                  }
+                  className="min-h-[32px] px-3 rounded-lg border border-[#E2E8F0] bg-[#F7F9FC] hover:bg-[#EEF3F8] text-xs font-medium text-[#334155] disabled:opacity-50"
+                >
+                  Auto-spread times
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div>
+                  <label htmlFor="reel-sched-start" className="block text-xs font-medium text-[#334155] mb-1">
+                    Start date
+                  </label>
+                  <input
+                    id="reel-sched-start"
+                    type="date"
+                    disabled={isAnyPublishing}
+                    min={getTodayDateString()}
+                    value={scheduleStartDate}
+                    onChange={(e) => setScheduleStartDate(e.target.value)}
+                    className="w-full min-h-[36px] rounded-lg border border-[#DCE3EC] bg-[#F7F9FC] px-3 text-xs font-mono text-[#0B1220] focus:bg-white focus:border-[#1D4ED8] focus:outline-none disabled:opacity-60"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="reel-posts-per-day" className="block text-xs font-medium text-[#334155] mb-1">
+                    Reels per day
+                  </label>
+                  <CustomSelect
+                    id="reel-posts-per-day"
+                    value={String(schedulePostsPerDay)}
+                    disabled={isAnyPublishing}
+                    onChange={(val) => handleSchedulePostsPerDayChange(Number(val))}
+                    options={Array.from({ length: 12 }, (_, i) => ({
+                      value: String(i + 1),
+                      label: `${i + 1} ${i === 0 ? 'Reel' : 'Reels'} / day`,
+                    }))}
+                  />
+                </div>
+                <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[#FAFBFD] border border-[#E2E8F0] px-3 py-2 text-xs text-[#526075]">
+                  <span>
+                    Span:{' '}
+                    <strong className="font-mono text-[#0B1220]">
+                      {queue.length > 0
+                        ? `${Math.max(1, Math.ceil(queue.length / schedulePostsPerDay))} day(s)`
+                        : '—'}
+                    </strong>
+                  </span>
+                  {reelSchedulePlan.timestamps.length > 0 && (
+                    <span className="font-mono text-[11px] text-[#334155]">
+                      {formatScheduleSlot(reelSchedulePlan.timestamps[0])} →{' '}
+                      {formatScheduleSlot(
+                        reelSchedulePlan.timestamps[reelSchedulePlan.timestamps.length - 1]
+                      )}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2">
+                {scheduleTimeSlots.map((slot, idx) => (
+                  <div
+                    key={idx}
+                    className="rounded-lg border border-[#DCE3EC] bg-[#F7F9FC] px-2.5 py-1.5 flex items-center justify-between gap-2"
+                  >
+                    <span className="text-[11px] font-mono text-[#64748B]">#{idx + 1}</span>
+                    <input
+                      type="time"
+                      disabled={isAnyPublishing}
+                      aria-label={`Reel schedule time slot ${idx + 1}`}
+                      value={slot}
+                      onChange={(e) =>
+                        setScheduleTimeSlots((prev) =>
+                          prev.map((s, i) => (i === idx ? e.target.value : s))
+                        )
+                      }
+                      className="min-w-0 flex-1 bg-transparent text-xs font-mono font-semibold text-[#0B1220] text-right focus:outline-none disabled:opacity-60"
+                    />
+                  </div>
+                ))}
+              </div>
+
+              {reelSchedulePlan.movedToOneHour > 0 && (
+                <div className="rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] px-3 py-2 text-xs text-[#1E3A8A] flex items-center gap-2">
+                  <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    {reelSchedulePlan.movedToOneHour} Reel(s) were in the past or under 10 minutes away, so they were set to <strong>1 hour from now</strong>
+                    {reelSchedulePlan.movedToOneHour > 1 ? ' (spaced 5 min apart).' : '.'}
+                  </span>
+                </div>
+              )}
+
+              {reelSchedulePlan.overflowCount > 0 && (
+                <div className="rounded-lg border border-[#B91C1C]/25 bg-[#FEF2F2] px-3 py-2 text-xs text-[#B91C1C] flex items-center gap-2">
+                  <XCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    {reelSchedulePlan.overflowCount} Reel(s) exceed Facebook’s 29-day API scheduling limit. Increase Reels per day or remove some videos.
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Post Queue List */}
           {queue.length > 0 && (
             <div className="space-y-3">
@@ -1506,10 +1825,26 @@ export function PostSection({
                                 <span className="inline-flex items-center gap-1 font-medium text-[#15803D]">
                                   <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
                                   <span>
-                                    {publishMode === 'DRAFT' ? 'Saved as draft' : 'Published'} ({doneIds.size}/{selectedPages.length})
+                                    {publishMode === 'DRAFT'
+                                      ? 'Saved as draft'
+                                      : publishMode === 'SCHEDULED'
+                                      ? 'Scheduled on Facebook'
+                                      : 'Published'}{' '}
+                                    ({doneIds.size}/{selectedPages.length})
                                   </span>
                                 </span>
                               )}
+                              {publishMode === 'SCHEDULED' &&
+                                !allSelectedDone &&
+                                plannedReelTimeById.has(item.id) && (
+                                  <span className="inline-flex items-center gap-1 font-mono font-medium text-[#1D4ED8]">
+                                    <CalendarClock className="w-3 h-3" aria-hidden="true" />
+                                    <span>
+                                      {formatScheduleSlot(plannedReelTimeById.get(item.id)!.unix)}
+                                      {plannedReelTimeById.get(item.id)!.moved ? ' (+1 hr)' : ''}
+                                    </span>
+                                  </span>
+                                )}
                               {item.uploadState === 'error' && (
                                 <span className="inline-flex items-center gap-1 font-medium text-[#B91C1C]">
                                   <XCircle className="w-3 h-3" aria-hidden="true" />
@@ -1867,30 +2202,38 @@ export function PostSection({
             </div>
 
             <div className="flex items-center gap-2.5 ml-auto">
-              {/* Publish / Draft segmented toggle */}
+              {/* Publish / Draft / Schedule segmented toggle */}
               <div className="inline-flex rounded-lg border border-[#DCE3EC] bg-[#F7F9FC] p-0.5">
-                {(['PUBLISHED', 'DRAFT'] as PublishMode[]).map((mode) => (
+                {(['PUBLISHED', 'DRAFT', 'SCHEDULED'] as PublishMode[]).map((mode) => (
                   <button
                     key={mode}
                     type="button"
                     disabled={isAnyPublishing}
                     onClick={() => setPublishMode(mode)}
-                    className={`min-h-[34px] px-3 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                    className={`min-h-[34px] px-2.5 sm:px-3 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
                       publishMode === mode
                         ? 'bg-white text-[#0B1220] shadow-xs'
                         : 'text-[#64748B] hover:text-[#0B1220]'
                     }`}
                   >
-                    {mode === 'PUBLISHED' ? 'Publish' : 'Draft'}
+                    {mode === 'PUBLISHED'
+                      ? 'Publish'
+                      : mode === 'DRAFT'
+                      ? 'Draft'
+                      : 'Schedule'}
                   </button>
                 ))}
               </div>
 
               <button
                 type="button"
-                disabled={isAnyPublishing || queueStats.readyTargets === 0}
+                disabled={
+                  isAnyPublishing ||
+                  queueStats.readyTargets === 0 ||
+                  (publishMode === 'SCHEDULED' && reelSchedulePlan.overflowCount > 0)
+                }
                 onClick={handlePublishAll}
-                className="min-h-[40px] px-5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:bg-[#94A3B8] text-xs sm:text-sm font-semibold text-white inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+                className="min-h-[40px] px-4 sm:px-5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:bg-[#94A3B8] text-xs sm:text-sm font-semibold text-white inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
               >
                 {batchActive ? (
                   <>
@@ -1901,9 +2244,17 @@ export function PostSection({
                   </>
                 ) : (
                   <>
-                    <Send className="w-3.5 h-3.5" aria-hidden="true" />
+                    {publishMode === 'SCHEDULED' ? (
+                      <CalendarClock className="w-3.5 h-3.5" aria-hidden="true" />
+                    ) : (
+                      <Send className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
                     <span>
-                      {publishMode === 'DRAFT' ? 'Save' : 'Publish'}
+                      {publishMode === 'DRAFT'
+                        ? 'Save'
+                        : publishMode === 'SCHEDULED'
+                        ? 'Schedule'
+                        : 'Publish'}
                       {queueStats.readyTargets > 0 ? ` ${queueStats.readyTargets}` : ''}{' '}
                       {queueStats.readyTargets === 1 ? 'Post' : 'Posts'}
                     </span>

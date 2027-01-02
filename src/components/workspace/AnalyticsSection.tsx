@@ -5,6 +5,7 @@ import {
   ArrowUp,
   ArrowUpDown,
   CheckCircle2,
+  Clock,
   ExternalLink,
   Film,
   Link2,
@@ -307,16 +308,19 @@ export function AnalyticsSection({
 
   const postStats = useMemo(() => {
     let published = 0;
+    let scheduled = 0;
     let draft = 0;
     let failed = 0;
     for (const p of scopedPosts) {
       if (p.status === 'published') published += 1;
+      else if (p.status === 'scheduled') scheduled += 1;
       else if (p.status === 'draft') draft += 1;
       else failed += 1;
     }
-    const attempts = published + failed;
-    const successRate = attempts > 0 ? Math.round((published / attempts) * 100) : null;
-    return { total: scopedPosts.length, published, draft, failed, successRate };
+    const attempts = published + scheduled + failed;
+    const successRate =
+      attempts > 0 ? Math.round(((published + scheduled) / attempts) * 100) : null;
+    return { total: scopedPosts.length, published, scheduled, draft, failed, successRate };
   }, [scopedPosts]);
 
   const aggregates = useMemo(() => {
@@ -926,6 +930,11 @@ export function AnalyticsSection({
                             <span className="inline-flex items-center gap-1 font-medium text-[#15803D]">
                               <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
                               <span>Published</span>
+                            </span>
+                          ) : post.status === 'scheduled' ? (
+                            <span className="inline-flex items-center gap-1 font-medium text-[#1D4ED8]">
+                              <Clock className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>Scheduled</span>
                             </span>
                           ) : post.status === 'draft' ? (
                             <span className="inline-flex items-center gap-1 font-medium text-[#B45309]">
